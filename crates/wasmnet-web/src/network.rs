@@ -318,6 +318,14 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
         self.sim_mut().set_journal(keep).map_err(|e| e.to_string())
     }
 
+    /// What the history of operator events keeps
+    /// ([`wasmnet_core::Network::set_op_states`]).
+    pub fn set_op_states(&mut self, keep: Keep) -> Result<(), String> {
+        self.sim_mut()
+            .set_op_states(keep)
+            .map_err(|e| e.to_string())
+    }
+
     /// What the output of devices created from now on keeps
     /// ([`wasmnet_core::Network::set_output_defaults`]).
     pub fn set_output_defaults(&mut self, keep: Keep) {

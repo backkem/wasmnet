@@ -608,14 +608,21 @@ pub extern "C" fn wn_add_op(op: *const u8, len: usize) -> i32 {
     }
 }
 
-/// The operator events' states, in the order they were added, as a `value` in the result;
-/// answers its length, or -1.
+/// The states of the operator events the history keeps, in the order they were added, from
+/// `wn_op_states_first` on, as a `value` in the result; answers its length, or -1.
 #[unsafe(no_mangle)]
 pub extern "C" fn wn_op_states() -> i32 {
     match with_network(|n| ops::op_states(&n.sim().op_states())) {
         Ok(v) => set_result(codec::encode_value(&v)),
         Err(e) => fail(e),
     }
+}
+
+/// The index of the oldest operator event whose state is kept: how many the history dropped
+/// from its head (0 without a network). Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_op_states_first() -> u32 {
+    with_network(|n| u32::try_from(n.sim().op_states_first()).unwrap_or(u32::MAX)).unwrap_or(0)
 }
 
 /// Every device's cost (its memory and peak memory, calls, polls, ...) as a `value` in the
@@ -848,6 +855,16 @@ pub extern "C" fn wn_set_journal(keep: *const u8, len: usize) -> i32 {
     match keep_value(keep, len) {
         Ok(k) => settled(with_network(|n| n.set_journal(k))),
         Err(e) => fail(format!("journal: {e}")),
+    }
+}
+
+/// What the history of operator events keeps: a [`Keep`](wasmnet_core::Keep) `value`. Answers
+/// 0, or -1 with the message in the result. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_op_states(keep: *const u8, len: usize) -> i32 {
+    match keep_value(keep, len) {
+        Ok(k) => settled(with_network(|n| n.set_op_states(k))),
+        Err(e) => fail(format!("op states: {e}")),
     }
 }
 

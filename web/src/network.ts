@@ -178,6 +178,7 @@ interface Exports {
   wn_set_capture(link: number, options: number, len: number): number;
   wn_set_frame_log(keep: number, len: number): number;
   wn_set_journal(keep: number, len: number): number;
+  wn_set_op_states(keep: number, len: number): number;
   wn_set_output_defaults(keep: number, len: number): number;
   wn_set_output(dev: number, keep: number, len: number): number;
   wn_schedule_command(dev: number, at: bigint, command: number, commandLen: number, argument: number, argumentLen: number): number;
@@ -192,6 +193,7 @@ interface Exports {
   wn_link_with(devA: number, portA: number, devB: number, portB: number, options: number, len: number): number;
   wn_add_op(op: number, len: number): number;
   wn_op_states(): number;
+  wn_op_states_first(): number;
   wn_costs(): number;
   wn_stdin(dev: number): number;
   wn_step(until: bigint): Promise<number>;
@@ -1434,11 +1436,28 @@ export class Network {
     return got;
   }
 
-  /** The operator events' states, in the order they were added. */
+  /**
+   * The operator events' states, in the order they were added: every one, or those
+   * `setOpStates` keeps, from index `opStatesFirst()` on.
+   */
   opStates(): OpState[] {
     const len = this.x.wn_op_states();
     if (len < 0) throw new Error(this.resultText());
     return codec.decodeValue(this.result(len)) as OpState[];
+  }
+
+  /** The index of the oldest operator event whose state is kept: how many the history dropped. */
+  opStatesFirst(): number {
+    return this.x.wn_op_states_first();
+  }
+
+  /**
+   * What the history of operator events keeps: every op's state ('all', the default), the
+   * newest that many (a ring), or none. An op not applied yet applies either way, and what an
+   * applied op did is never kept, only its state.
+   */
+  setOpStates(keep: Keep): void {
+    this.keep(keep, (p, l) => this.x.wn_set_op_states(p, l));
   }
 
   /** Every device's cost so far: its memory and peak memory (bytes), calls and polls. */

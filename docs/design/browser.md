@@ -184,19 +184,21 @@ after every poll of its actor (`MemoryBudget::observe`). What differs from wasmt
 
 The simulator's own memory is the module's one linear memory, which never shrinks. What grows
 in it with virtual time is the records: every link's capture, the frame log (a record per
-transmission, on every Ethernet link, whatever its capture keeps), the journal and each
-device's output. A page that runs for long sets what each keeps as a native embedder would
-([links.md](links.md#what-a-network-records)), before it makes the links:
-`Network.setCaptureDefaults({ keep })` for every link made from then on, the links its devices
-make through `wasmnet:infra` included, `Network.setFrameLog(keep)`, `Network.setJournal(keep)`
-and `Network.setOutputDefaults(keep)` (or a device's `output` option), each a `Keep`: `'all'`,
-`'nothing'` or a number for the newest that many; `setCapture(link, options)` and
-`setOutput(device, keep)` change one later. `run`'s `onJournal` reads the journal after every
-step, so it hands over every entry however small the journal's ring; `outputFrom(device, from)`
-follows a device's raw output by offset. The page test's step "a bounded run's records stay
-flat" runs a busy network with every bound and checks that the module's memory stops growing,
-that `onJournal` and `outputFrom` saw everything the unbounded run did, and that the captures
-keep exactly their newest packets.
+transmission, on every Ethernet link, whatever its capture keeps), the journal, each device's
+output and the states of the operator events a page places. A page that runs for long sets what
+each keeps as a native embedder would ([links.md](links.md#what-a-network-records)), before it
+makes the links: `Network.setCaptureDefaults({ keep })` for every link made from then on, the
+links its devices make through `wasmnet:infra` included, `Network.setFrameLog(keep)`,
+`Network.setJournal(keep)`, `Network.setOutputDefaults(keep)` (or a device's `output` option)
+and `Network.setOpStates(keep)`, each a `Keep`: `'all'`, `'nothing'` or a number for the newest
+that many; `setCapture(link, options)` and `setOutput(device, keep)` change one later. `run`'s
+`onJournal` reads the journal after every step, so it hands over every entry however small the
+journal's ring; `outputFrom(device, from)` follows a device's raw output by offset;
+`opStatesFirst()` says which op the kept states start at. The page test's step "a bounded run's
+records stay flat" runs a busy network with every bound and an operator event every 20 ms, and
+checks that the module's memory stops growing, that `onJournal` and `outputFrom` saw everything
+the unbounded run did, that the captures keep exactly their newest packets and the history the
+states of the newest 64 ops, and that every op applied.
 
 The Worker the devices run in stays flat too from `codelib-web` 0.1.3 on: jco 1.42.0's runtime
 kept every stream, future and copy buffer a component ever used, and the kit's patches now free

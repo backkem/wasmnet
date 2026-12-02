@@ -777,12 +777,14 @@ function packetsAndDrops(pcap: Uint8Array): { kept: number[]; dropped: number[] 
  * whose answers it prints, its memory read every 20 ms of virtual time. Bounded, set before the
  * links are made: every link keeps the first 128 bytes of its newest 512 packets, the frame log
  * its newest 1,024 records, the journal its newest 64 entries, the console its newest 64 bytes
- * of output and the other devices none (`setCaptureDefaults`, `setFrameLog`, `setJournal`,
- * `setOutputDefaults`, the device's `output`): the simulator's memory stops growing once they
- * are full. The journal is digested as `run`'s `onJournal` hands it over and the console's
- * output as `outputFrom` follows it, every 20 ms: whatever is kept, both see everything. Reports
- * the memory samples, each link's packets kept and dropped per interface, the journal's digest
- * and count, and the console's output as followed and as kept.
+ * of output and the other devices none, the operator events' history the states of the newest
+ * 64 (`setCaptureDefaults`, `setFrameLog`, `setJournal`, `setOutputDefaults`, the device's
+ * `output`, `setOpStates`): the simulator's memory stops growing once they are full, though an
+ * operator event is placed every 20 ms. The journal is digested as `run`'s `onJournal` hands it
+ * over and the console's output as `outputFrom` follows it, every 20 ms: whatever is kept, both
+ * see everything. Reports the memory samples, each link's packets kept and dropped per
+ * interface, the journal's digest and count, the console's output as followed and as kept, and
+ * the operator events placed and the states kept.
  */
 async function bounded(net: Network, bound: boolean): Promise<Record<string, string>> {
   if (bound) {
@@ -790,6 +792,7 @@ async function bounded(net: Network, bound: boolean): Promise<Record<string, str
     net.setFrameLog(1024);
     net.setJournal(64);
     net.setOutputDefaults('nothing');
+    net.setOpStates(64);
   }
   const sw = await net.device('sw', 'switch', { ports: '4' });
   const server = await net.device('server', 'node-http-server', { mac: '02:00:00:00:00:01', ipv4: '10.0.0.1/24', 'app.http-server.listen': '0.0.0.0:80' });
@@ -808,7 +811,7 @@ async function bounded(net: Network, bound: boolean): Promise<Record<string, str
   );
   net.link(server.port(0), sw.port(1), 150_000n);
   net.link(client.port(0), sw.port(2), 100_000n);
-  net.link(term.port(0), sw.port(3), 100_000n);
+  const termLink = net.link(term.port(0), sw.port(3), 100_000n);
   for (let k = 1n; k <= 40n; k++) net.op({ kind: 'stdin', device: 'term', bytes: 'GET http://web/\n', at: k * 50_000_000n });
   const memory = () => (net as unknown as { x: { memory: WebAssembly.Memory } }).x.memory.buffer.byteLength;
   const samples: number[] = [];
@@ -817,7 +820,12 @@ async function bounded(net: Network, bound: boolean): Promise<Record<string, str
   let followed = '';
   let next = 0n;
   const decoder = new TextDecoder();
+  let ops = 40;
   for (let at = 20_000_000n; ; at += 20_000_000n) {
+    // An operator event a step, as a page that runs for hours places them: the console's link
+    // set to the latency it has (a change the network applies itself, and which changes nothing).
+    net.op({ kind: 'latency', link: termLink.name, ns: 100_000n, at: at - 10_000_000n });
+    ops++;
     const outcome = await net.run({ deadline: at, onJournal: (fresh) => entries.push(...fresh.map(text)) });
     samples.push(memory());
     const { from, bytes } = net.outputFrom(term, next);
@@ -838,6 +846,9 @@ async function bounded(net: Network, bound: boolean): Promise<Record<string, str
     done: String(done),
     followed,
     output: decoder.decode(net.output(term)),
+    ops: String(ops),
+    opStates: JSON.stringify(net.opStates().map((s) => s.state)),
+    opStatesFirst: String(net.opStatesFirst()),
   };
 }
 

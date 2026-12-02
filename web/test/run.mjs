@@ -371,7 +371,7 @@ await step('what a frame-heavy run costs in the page: a 2 MB fetch through the s
   return { sync: await measure('frames'), suspending: await measure('frames-suspending') };
 });
 
-await step("a bounded run's records stay flat: each capture a ring of its newest 512 packets, the frame log its newest 1,024 records, the journal its newest 64 entries, a console its newest 64 bytes, and nothing else changes", async () => {
+await step("a bounded run's records stay flat: each capture a ring of its newest 512 packets, the frame log its newest 1,024 records, the journal its newest 64 entries, a console its newest 64 bytes, the operator events' history the newest 64 of one a step, and nothing else changes", async () => {
   const b = (await page.evaluate(() => window.wasmnetScenario('bounded', '42'))).notes;
   const u = (await page.evaluate(() => window.wasmnetScenario('unbounded', '42'))).notes;
   if (Number(b.done) < 12 || b.done !== u.done) throw new Error(`fetches done: ${b.done} bounded, ${u.done} unbounded`);
@@ -390,6 +390,11 @@ await step("a bounded run's records stay flat: each capture a ring of its newest
     if (l.kept[0] + l.kept[1] !== Math.min(512, whole.kept[0] + whole.kept[1])) throw new Error(`link ${i}: the ring kept ${l.kept} packets`);
     if (l.kept.some((k, e) => k + l.dropped[e] !== whole.kept[e])) throw new Error(`link ${i}: kept ${l.kept} and dropped ${l.dropped}, of ${whole.kept}`);
   }
+  // The operator events, one a step: every one applied in both runs; the bounded history kept
+  // the states of the newest 64.
+  const [bo, uo] = [JSON.parse(b.opStates), JSON.parse(u.opStates)];
+  if (b.ops !== u.ops || Number(u.ops) < 10_000 || uo.length !== Number(u.ops) || uo.some((s) => s !== 'applied')) throw new Error(`operator events: ${u.ops} placed, ${uo.length} states kept unbounded, ${uo.filter((s) => s !== 'applied').length} not applied`);
+  if (bo.length !== 64 || Number(b.opStatesFirst) !== Number(b.ops) - 64 || bo.some((s) => s !== 'applied')) throw new Error(`the bounded history kept ${bo.length} states from ${b.opStatesFirst}, of ${b.ops}: ${bo.join(',')}`);
   // Flat: from a third of the run on, the bounded simulator's memory does not grow (a page of
   // 64 KiB at most), and it ends megabytes below the unbounded one, which grows in large steps
   // (its records double their buffers) and so need not grow in any one window.
