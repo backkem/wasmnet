@@ -3,7 +3,8 @@
 //!
 //! Writes one little-endian section: a Section Header Block, one Interface Description Block per
 //! interface (linktype 1 = Ethernet, `if_tsresol` = 9 so timestamps are nanoseconds), and
-//! Enhanced Packet Blocks (optionally with an `epb_flags` direction). Timestamps are always
+//! Enhanced Packet Blocks (optionally with an `epb_flags` direction), and Interface Statistics
+//! Blocks that count the packets a capture dropped (`isb_osdrop`). Timestamps are always
 //! passed in by the caller (virtual nanoseconds), and no host name, OS or wall-clock option is
 //! ever emitted, so the same inputs always give byte-identical output.
 //! Spec: <https://www.ietf.org/archive/id/draft-ietf-opsawg-pcapng-03.html>.
@@ -13,6 +14,7 @@ use alloc::vec::Vec;
 const SHB_TYPE: u32 = 0x0A0D_0D0A;
 const IDB_TYPE: u32 = 0x0000_0001;
 const EPB_TYPE: u32 = 0x0000_0006;
+const ISB_TYPE: u32 = 0x0000_0005;
 const BYTE_ORDER_MAGIC: u32 = 0x1A2B_3C4D;
 const LINKTYPE_ETHERNET: u16 = 1;
 
@@ -23,6 +25,7 @@ const OPT_IF_NAME: u16 = 2;
 const OPT_IF_DESCRIPTION: u16 = 3;
 const OPT_IF_TSRESOL: u16 = 9;
 const OPT_EPB_FLAGS: u16 = 2;
+const OPT_ISB_OSDROP: u16 = 7;
 /// `if_tsresol` value: high bit clear, so the resolution is 10^-9 s.
 const TSRESOL_NANOS: u8 = 9;
 
@@ -219,9 +222,39 @@ impl PcapNgEncoder {
         })
     }
 
+    /// Appends an Interface Statistics Block for `iface` at `timestamp_ns` whose `isb_osdrop`
+    /// says that the capture dropped `dropped` of the interface's packets: packets it took and
+    /// did not keep, such as the oldest of a capture that keeps only its newest packets.
+    /// Wireshark shows the count as the interface's dropped packets.
+    pub fn write_interface_statistics(
+        &mut self,
+        iface: InterfaceId,
+        timestamp_ns: u64,
+        dropped: u64,
+    ) -> Result<(), PcapNgError> {
+        if iface.0 as usize >= self.snaplens.len() {
+            return Err(PcapNgError::UnknownInterface(iface.0));
+        }
+        self.block(ISB_TYPE, |b| {
+            put_u32(b, iface.0);
+            put_u32(b, (timestamp_ns >> 32) as u32);
+            put_u32(b, timestamp_ns as u32);
+            let mut opts = Options::new(b);
+            opts.add(OPT_ISB_OSDROP, &dropped.to_le_bytes())?;
+            opts.finish();
+            Ok(())
+        })
+    }
+
     /// Everything encoded so far that has not been taken.
     pub fn bytes(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Forgets the bytes encoded so far and keeps the buffer, for a caller that moves each
+    /// block elsewhere as it is written. Later blocks continue the same section.
+    pub fn clear(&mut self) {
+        self.buf.clear();
     }
 
     /// Drains the encoded bytes. Later blocks continue the same section.

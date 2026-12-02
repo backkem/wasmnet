@@ -2,8 +2,9 @@
 //!
 //! It is written independently of the encoder in [`crate::pcapng`] so that it can check the
 //! encoder's output. It accepts one little-endian section with Section Header, Interface
-//! Description and Enhanced Packet Blocks, and skips any other block type. Every length, padding
-//! and option is checked. Anything a strict reader such as Wireshark would reject is an error.
+//! Description, Enhanced Packet and Interface Statistics Blocks, and skips any other block type.
+//! Every length, padding and option is checked. Anything a strict reader such as Wireshark would
+//! reject is an error.
 //! It also reads and writes the [`LinkEnd`] descriptions a link's capture can carry.
 
 use alloc::borrow::ToOwned;
@@ -20,6 +21,7 @@ pub use crate::pcapng::Direction;
 const SHB: u32 = 0x0A0D_0D0A;
 const IDB: u32 = 0x0000_0001;
 const EPB: u32 = 0x0000_0006;
+const ISB: u32 = 0x0000_0005;
 const BYTE_ORDER_MAGIC: u32 = 0x1A2B_3C4D;
 
 /// Why a capture is invalid, and where.
@@ -43,6 +45,11 @@ pub struct Interface {
     pub description: Option<String>,
     /// `if_tsresol` (6 = microseconds when absent).
     pub tsresol: u8,
+    /// `isb_osdrop` of the interface's last Interface Statistics Block that has one: how many
+    /// of its packets the capture dropped. In a wasmnet link's capture that keeps only its
+    /// newest packets (`CaptureOptions::keep` in `wasmnet-core`), the packets dropped from its
+    /// head.
+    pub dropped: Option<u64>,
 }
 
 /// One Enhanced Packet Block.
@@ -281,6 +288,14 @@ fn parse_blocks(bytes: &[u8], header_only: bool) -> Result<Capture, PcapError> {
             IDB => cap
                 .interfaces
                 .push(parse_idb(body).map_err(|r| err(at, &r))?),
+            ISB if !header_only => {
+                let isb = parse_isb(body, &cap.interfaces).map_err(|r| err(at, &r))?;
+                if let Some((i, dropped)) =
+                    isb.and_then(|(iface, d)| Some((cap.interfaces.get_mut(iface)?, d)))
+                {
+                    i.dropped = Some(dropped);
+                }
+            }
             EPB if header_only => break,
             EPB => {
                 let p = parse_epb(body, &cap.interfaces).map_err(|r| err(at, &r))?;
@@ -366,6 +381,7 @@ fn parse_idb(body: &[u8]) -> Result<Interface, String> {
         name: None,
         description: None,
         tsresol: 6,
+        dropped: None,
     };
     for (code, value) in options(&body[8..])? {
         match code {
@@ -381,6 +397,22 @@ fn parse_idb(body: &[u8]) -> Result<Interface, String> {
         }
     }
     Ok(iface)
+}
+
+/// An Interface Statistics Block's interface and its `isb_osdrop`, if it has one.
+fn parse_isb(body: &[u8], interfaces: &[Interface]) -> Result<Option<(usize, u64)>, String> {
+    let interface = le32(body, 0).ok_or("truncated ISB")? as usize;
+    if interface >= interfaces.len() {
+        return Err(format!("ISB refers to unknown interface {interface}"));
+    }
+    let mut dropped = None;
+    for (code, value) in options(body.get(12..).ok_or("truncated ISB")?)? {
+        if code == 7 {
+            let value: [u8; 8] = value.try_into().map_err(|_| "isb_osdrop must be 8 bytes")?;
+            dropped = Some(u64::from_le_bytes(value));
+        }
+    }
+    Ok(dropped.map(|d| (interface, d)))
 }
 
 fn parse_epb(body: &[u8], interfaces: &[Interface]) -> Result<Packet, String> {
@@ -495,6 +527,37 @@ mod tests {
     }
 
     #[test]
+    fn statistics_say_how_many_packets_an_interface_dropped() {
+        let mut enc = PcapNgEncoder::new("wasmnet").unwrap();
+        let a = enc.add_ethernet_interface("a:0", 0).unwrap();
+        let b = enc.add_ethernet_interface("b:0", 0).unwrap();
+        enc.write_interface_statistics(b, 7, 3).unwrap();
+        enc.write_packet(a, 9, &[1, 2]).unwrap();
+        let cap = parse(enc.bytes()).unwrap();
+        assert_eq!(cap.interfaces[0].dropped, None);
+        assert_eq!(cap.interfaces[1].dropped, Some(3));
+        assert_eq!(cap.packets.len(), 1);
+        // The header alone does not read statistics.
+        assert_eq!(
+            parse_header(enc.bytes()).unwrap().interfaces[1].dropped,
+            None
+        );
+        assert_eq!(
+            enc.write_interface_statistics(crate::InterfaceId(2), 0, 1),
+            Err(crate::PcapNgError::UnknownInterface(2))
+        );
+        // An ISB of an interface the section does not have is an error.
+        let mut isb = 5u32.to_le_bytes().to_vec();
+        isb.extend_from_slice(&[0; 8]);
+        assert!(parse_isb(&isb, &cap.interfaces).is_err());
+        // And so is an `isb_osdrop` of the wrong size.
+        let mut isb = 0u32.to_le_bytes().to_vec();
+        isb.extend_from_slice(&[0; 8]);
+        isb.extend_from_slice(&[7, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(parse_isb(&isb, &cap.interfaces).is_err());
+    }
+
+    #[test]
     fn a_huge_captured_length_is_an_error() {
         // Interface 0 has no snaplen; the EPB claims u32::MAX captured bytes.
         let iface = Interface {
@@ -503,6 +566,7 @@ mod tests {
             name: None,
             description: None,
             tsresol: 6,
+            dropped: None,
         };
         let mut epb = vec![0u8; 12];
         epb.extend_from_slice(&u32::MAX.to_le_bytes());
