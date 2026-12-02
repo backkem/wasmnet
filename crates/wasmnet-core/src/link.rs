@@ -12,7 +12,8 @@
 //!
 //! Each link has one pcap-ng capture with one interface per end (`<device>:<port>`), so a link's
 //! file shows what each NIC saw and when, with direction flags and virtual-ns timestamps. The
-//! frame log keeps every transmission with its fate, for run records and assertions.
+//! frame log keeps every transmission with its fate, for run records and assertions. Either can
+//! keep only its newest entries instead ([`CaptureOptions::keep`], `Network::set_frame_log_keep`).
 //!
 //! The only frame parsing here is the L2 header length (for the MTU), which is link-model
 //! behaviour like a PHY's maximum frame size, not networking logic.
@@ -21,7 +22,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use wasmnet_wire::{Direction, EthernetFrame, InterfaceId, MacAddr, PcapNgEncoder};
+use wasmnet_wire::{Direction, EthernetFrame, MacAddr, PcapNgEncoder};
+
+mod capture;
+use capture::LinkCapture;
 
 use crate::clock::{Delivery, DeviceIdx, EventKey, Nanos, Tag, VirtualClock};
 use crate::digest::{self, Digest};
@@ -123,6 +127,9 @@ impl LinkStats {
 /// assert_eq!(CaptureOptions::default().record(false).kept(1514), 0);
 /// assert_eq!(headers.kept(1514), 128);
 /// assert_eq!(headers.kept(60), 60);
+/// // A ring: the newest 4096 packets, whatever the run's length.
+/// assert_eq!(headers.keep(4096).keep, Some(4096));
+/// assert_eq!(CaptureOptions::default().keep, None);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -138,6 +145,14 @@ pub struct CaptureOptions {
     /// Name the link's two ends in the capture header: each interface's `if_description` is a
     /// [`LinkEnd`](crate::pcap::LinkEnd). Default off (no description, as before the option).
     pub name_ends: bool,
+    /// Keep only the newest this many packets in the capture (a frame that arrives is two: the
+    /// sender's outbound packet and the receiver's inbound one), dropping the oldest as new
+    /// ones come, so the capture's memory stays bounded however long the run. The capture then
+    /// says how many each interface dropped (an Interface Statistics Block after the header;
+    /// [`pcap::Interface::dropped`](crate::pcap::Interface::dropped)). It bounds the capture
+    /// only: the frame log has its own bound (`Network::set_frame_log_keep`). Default `None`:
+    /// every packet.
+    pub keep: Option<u32>,
 }
 
 impl Default for CaptureOptions {
@@ -146,6 +161,7 @@ impl Default for CaptureOptions {
             record: true,
             snap_len: 0,
             name_ends: false,
+            keep: None,
         }
     }
 }
@@ -166,6 +182,12 @@ impl CaptureOptions {
     /// Naming the link's ends in the capture header, or not.
     pub const fn name_ends(mut self, on: bool) -> Self {
         self.name_ends = on;
+        self
+    }
+
+    /// Keeping only the newest `packets` packets in the capture.
+    pub const fn keep(mut self, packets: u32) -> Self {
+        self.keep = Some(packets);
         self
     }
 
@@ -690,10 +712,14 @@ struct PanelState {
     links: Vec<Link>,
     /// `(device, port) -> (link, end)`.
     ends: BTreeMap<(DeviceIdx, u32), (usize, usize)>,
-    frames: Vec<FrameRecord>,
+    /// The frame log: the records kept, oldest first. The first is record `frames_first` of
+    /// every record so far; with `frame_keep`, at most that many are kept.
+    frames: VecDeque<FrameRecord>,
+    frames_first: usize,
+    frame_keep: Option<usize>,
     transitions: Vec<LinkTransition>,
-    /// The tag of each frame-log record and of each transition (multi-site merging).
-    frame_tags: Vec<Tag>,
+    /// The tag of each frame-log record kept and of each transition (multi-site merging).
+    frame_tags: VecDeque<Tag>,
     transition_tags: Vec<Tag>,
     /// Multi-site: frames for devices on another site, not yet sent.
     outbox: Vec<RemoteFrame>,
@@ -708,6 +734,27 @@ struct PanelState {
     /// What new links' captures keep, and their series (the network's defaults).
     capture: CaptureOptions,
     series: Option<SeriesOptions>,
+}
+
+impl PanelState {
+    /// Appends a frame-log record, then keeps the newest `frame_keep`.
+    fn log_frame(&mut self, record: FrameRecord, tag: Tag) {
+        self.frames.push_back(record);
+        self.frame_tags.push_back(tag);
+        self.trim_frames();
+    }
+
+    /// Drops the oldest frame-log records until at most `frame_keep` remain.
+    fn trim_frames(&mut self) {
+        let Some(keep) = self.frame_keep else {
+            return;
+        };
+        while self.frames.len() > keep {
+            self.frames.pop_front();
+            self.frame_tags.pop_front();
+            self.frames_first += 1;
+        }
+    }
 }
 
 struct DeviceEntry {
@@ -727,8 +774,7 @@ struct Link {
     up: bool,
     /// Bumped every time the link goes down, so frames in flight across a down edge are lost.
     generation: u64,
-    pcap: PcapNgEncoder,
-    ifaces: [InterfaceId; 2],
+    pcap: LinkCapture,
     stats: LinkStats,
     /// Unwired.
     removed: bool,
@@ -765,15 +811,13 @@ impl Link {
     }
 
     /// Writes one packet to the capture, unless the link records nothing (the encoder keeps
-    /// the snap length of the header).
+    /// the snap length of the header), and keeps the newest `keep`.
     fn tap(&mut self, end: usize, at: Nanos, frame: &[u8], direction: Direction) {
         if !self.capture.record {
             return;
         }
-        // Only a > 4 GiB frame could fail to encode; such a frame is still delivered.
-        let _ = self
-            .pcap
-            .write_packet_directed(self.ifaces[end], at, frame, direction);
+        self.pcap
+            .write(end, at, frame, direction, self.capture.keep);
         self.recorded = true;
     }
 
@@ -811,7 +855,7 @@ fn capture_header(
     names: [(&str, u32); 2],
     created_at: Nanos,
     capture: CaptureOptions,
-) -> (PcapNgEncoder, [InterfaceId; 2]) {
+) -> LinkCapture {
     // Building a capture header cannot fail for names this short; fall back to no names.
     let mut pcap = PcapNgEncoder::new(PCAP_USER_APPL).expect("static SHB fits");
     let snap = capture.snap_len;
@@ -829,7 +873,7 @@ fn capture_header(
             .expect("IDB without options fits")
     };
     let ifaces = [iface(0), iface(1)];
-    (pcap, ifaces)
+    LinkCapture::new(pcap, ifaces)
 }
 
 /// One direction of a link: its impairments, its transmitter and its random streams.
@@ -997,7 +1041,7 @@ impl Panel {
             (s.devices[a.0].name.as_str(), a.1),
             (s.devices[b.0].name.as_str(), b.1),
         ];
-        let (pcap, ifaces) = capture_header(&name, names, at, capture);
+        let pcap = capture_header(&name, names, at, capture);
         let series = s.series.map(Series::new);
         s.links.push(Link {
             name,
@@ -1010,7 +1054,6 @@ impl Panel {
             kind: LinkKind::Ethernet,
             cable: None,
             pcap,
-            ifaces,
             stats: LinkStats::default(),
             lanes: Default::default(),
             capture,
@@ -1119,7 +1162,8 @@ impl Panel {
     }
 
     /// Sets what `link` records. Before its first packet the capture header is written again
-    /// (snap length, names); after it, only `record` changes.
+    /// (snap length, names); after it, only `record` and `keep` change (a smaller `keep` drops
+    /// the oldest packets at once).
     pub(crate) fn set_capture(&self, link: usize, capture: CaptureOptions) {
         let mut s = self.state();
         let names = s.links[link]
@@ -1128,14 +1172,46 @@ impl Panel {
         let l = &mut s.links[link];
         if l.recorded {
             l.capture.record = capture.record;
+            l.capture.keep = capture.keep;
+            l.pcap.trim(capture.keep);
             return;
         }
         let names = [
             (names[0].0.as_str(), names[0].1),
             (names[1].0.as_str(), names[1].1),
         ];
-        (l.pcap, l.ifaces) = capture_header(&l.name, names, l.created_at, capture);
+        l.pcap = capture_header(&l.name, names, l.created_at, capture);
         l.capture = capture;
+    }
+
+    /// Keeps the newest `keep` frame-log records from now on (every one with `None`); a
+    /// smaller bound drops the oldest at once.
+    pub(crate) fn set_frame_keep(&self, keep: Option<usize>) {
+        let mut s = self.state();
+        s.frame_keep = keep;
+        s.trim_frames();
+    }
+
+    pub(crate) fn frame_keep(&self) -> Option<usize> {
+        self.state().frame_keep
+    }
+
+    /// Whether a device of the network runs on another site.
+    pub(crate) fn is_split(&self) -> bool {
+        self.state().devices.iter().any(|d| d.remote)
+    }
+
+    /// Whether anything is bounded: the frame log, the capture defaults or a link's capture.
+    pub(crate) fn bounded(&self) -> bool {
+        let s = self.state();
+        s.frame_keep.is_some()
+            || s.capture.keep.is_some()
+            || s.links.iter().any(|l| l.capture.keep.is_some())
+    }
+
+    /// How many packets `link`'s capture dropped from its head, per end.
+    pub(crate) fn capture_dropped(&self, link: usize) -> [u64; 2] {
+        self.state().links[link].pcap.dropped()
     }
 
     /// Starts (or with `None` ends) `link`'s series; a new one starts empty.
@@ -1201,7 +1277,7 @@ impl Panel {
     }
 
     pub(crate) fn frame_tags(&self) -> Vec<Tag> {
-        self.state().frame_tags.clone()
+        self.state().frame_tags.iter().cloned().collect()
     }
 
     /// Sets a remote device's ports (learned from its site in the join handshake).
@@ -1311,7 +1387,7 @@ impl Panel {
     pub(crate) fn pcap(&self, link: usize) -> Vec<u8> {
         let s = self.state();
         let l = &s.links[link];
-        with_notes(l.pcap.bytes(), &l.notes)
+        with_notes(&l.pcap.bytes(), &l.notes)
     }
 
     /// Sets the notes `link`'s capture carries (checked by [`crate::pcap::check_notes`]).
@@ -1319,21 +1395,30 @@ impl Panel {
         self.state().links[link].notes = notes;
     }
 
+    /// The frame log's records kept, oldest first.
     pub(crate) fn frames(&self) -> Vec<FrameRecord> {
-        self.state().frames.clone()
+        self.state().frames.iter().cloned().collect()
     }
 
+    /// The index of the next record: every record so far, kept or dropped.
     pub(crate) fn frames_len(&self) -> usize {
-        self.state().frames.len()
+        let s = self.state();
+        s.frames_first + s.frames.len()
     }
 
-    /// Frame records `from..` with their tags.
+    /// The index of the oldest record kept: how many were dropped.
+    pub(crate) fn frames_first(&self) -> usize {
+        self.state().frames_first
+    }
+
+    /// The records kept from index `from` on (from the oldest kept, if it is later), with
+    /// their tags.
     pub(crate) fn frames_from(&self, from: usize) -> Vec<(FrameRecord, Tag)> {
         let s = self.state();
         s.frames
             .iter()
             .zip(&s.frame_tags)
-            .skip(from)
+            .skip(from.saturating_sub(s.frames_first))
             .map(|(f, t)| (f.clone(), t.clone()))
             .collect()
     }
@@ -1408,7 +1493,7 @@ impl Panel {
             s.devices[device].dropped += 1;
             return;
         };
-        let frame_id = s.frames.len();
+        let frame_id = s.frames_first + s.frames.len();
         let to_end = 1 - end;
         let peer_remote = s.devices[s.links[link_id].ends[to_end].0].remote;
         if s.links[link_id].kind.is_cable() {
@@ -1540,8 +1625,7 @@ impl Panel {
             bytes: link.kept(&frame),
         };
         if drop_reason.is_some() {
-            s.frames.push(record);
-            s.frame_tags.push(tag);
+            s.log_frame(record, tag);
             return;
         }
         link.tap(end, now, &frame, Direction::Outbound);
@@ -1559,8 +1643,7 @@ impl Panel {
         };
         let generation = link.generation;
         let tap_bytes = (peer_remote && record_taps).then(|| record.bytes.clone());
-        s.frames.push(record);
-        s.frame_tags.push(tag.clone());
+        s.log_frame(record, tag.clone());
         if peer_remote {
             // A WAN link: record this site's half of the capture (as the link keeps it) and
             // hand the frame to site sync, keyed exactly as a local delivery would be.
@@ -1656,8 +1739,13 @@ impl Panel {
                 frame_id: d.frame_id,
                 fate,
             });
-        } else {
-            s.frames[d.frame_id].fate = fate;
+        } else if let Some(record) = d
+            .frame_id
+            .checked_sub(s.frames_first)
+            .and_then(|i| s.frames.get_mut(i))
+        {
+            // A record dropped from the frame log's head meanwhile has no fate to set.
+            record.fate = fate;
         }
         delivered
     }
@@ -2190,6 +2278,125 @@ mod tests {
         assert_eq!(last.0, 1_000);
         assert_eq!(last.1.lost[0], 1);
         assert_eq!(panel.link_series(link).len(), 3);
+    }
+
+    /// Sends `n` frames of varied sizes, alternating a -> b and b -> a, one per instant, each
+    /// delivered before the next is sent; the panel records with `capture` and `frame_keep`.
+    fn traffic(n: usize, capture: CaptureOptions, frame_keep: Option<usize>) -> Panel {
+        let (clock, panel, _) = recording_panel(capture);
+        panel.set_frame_keep(frame_keep);
+        for i in 0..n {
+            clock.advance_to(i as Nanos * 100);
+            let (device, port) = if i % 2 == 0 { (0, 0) } else { (1, 1) };
+            panel.transmit(&clock, device, port, frame(46 + (i * 7) % 50));
+            drain_arrivals(&clock, &panel);
+        }
+        panel
+    }
+
+    #[test]
+    fn a_capture_that_keeps_k_packets_is_the_tail_of_the_whole_one() {
+        for n in [0, 1, 2, 5, 9] {
+            let whole = traffic(n, CaptureOptions::default(), None);
+            let whole_cap = crate::pcap::parse(&whole.pcap(0)).unwrap();
+            for k in 0..12u32 {
+                let ring = traffic(n, CaptureOptions::default().keep(k), None);
+                let bytes = ring.pcap(0);
+                let cap = crate::pcap::parse(&bytes).unwrap();
+                let kept = whole_cap.packets.len().min(k as usize);
+                let dropped = &whole_cap.packets[..whole_cap.packets.len() - kept];
+                assert_eq!(
+                    cap.packets,
+                    whole_cap.packets[dropped.len()..],
+                    "n {n} k {k}"
+                );
+                let per_end = |end| dropped.iter().filter(|p| p.interface == end).count() as u64;
+                assert_eq!(
+                    ring.capture_dropped(0),
+                    [per_end(0), per_end(1)],
+                    "n {n} k {k}"
+                );
+                for (end, iface) in cap.interfaces.iter().enumerate() {
+                    let n = per_end(end as u32);
+                    assert_eq!(iface.dropped, (n > 0).then_some(n), "n {n} k {k}");
+                }
+                if dropped.is_empty() {
+                    assert_eq!(bytes, whole.pcap(0), "nothing dropped: the same bytes");
+                }
+                // The frame log and the counters do not depend on the capture's bound.
+                assert_eq!(ring.frames(), whole.frames());
+                assert_eq!(ring.link_stats(0), whole.link_stats(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_keep_drops_the_oldest_packets_at_once() {
+        let (clock, panel, link) = recording_panel(CaptureOptions::default());
+        exchange(&clock, &panel);
+        assert_eq!(
+            crate::pcap::parse(&panel.pcap(link)).unwrap().packets.len(),
+            4
+        );
+        panel.set_capture(link, CaptureOptions::default().keep(1));
+        let cap = crate::pcap::parse(&panel.pcap(link)).unwrap();
+        assert_eq!(cap.packets.len(), 1);
+        assert_eq!(panel.capture_dropped(link).iter().sum::<u64>(), 3);
+        assert_eq!(panel.link_info(link).capture.keep, Some(1));
+    }
+
+    #[test]
+    fn a_frame_log_that_keeps_k_records_is_the_tail_of_the_whole_one() {
+        let n = 9;
+        let whole = traffic(n, CaptureOptions::default(), None);
+        let all = whole.frames();
+        assert_eq!(
+            (all.len(), whole.frames_len(), whole.frames_first()),
+            (n, n, 0)
+        );
+        for k in 0..12 {
+            let ring = traffic(n, CaptureOptions::default(), Some(k));
+            let first = n.saturating_sub(k);
+            assert_eq!(
+                ring.frames(),
+                all[first..],
+                "k {k}: the newest, with their fates"
+            );
+            assert_eq!((ring.frames_len(), ring.frames_first()), (n, first));
+            let from: Vec<_> = ring.frames_from(0).into_iter().map(|(f, _)| f).collect();
+            assert_eq!(from, all[first..], "k {k}: from an index already dropped");
+            let late: Vec<_> = ring
+                .frames_from(n - 1)
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect();
+            assert_eq!(late, all[n - k.min(1)..], "k {k}: from the newest");
+            assert_eq!(ring.frame_tags(), whole.frame_tags()[first..]);
+            // The captures and the counters do not depend on the frame log's bound.
+            assert_eq!(ring.pcap(0), whole.pcap(0));
+            assert_eq!(ring.link_stats(0), whole.link_stats(0));
+        }
+        // A smaller bound drops the oldest at once; `None` keeps every record from then on.
+        whole.set_frame_keep(Some(2));
+        assert_eq!(
+            (whole.frames(), whole.frames_first()),
+            (all[n - 2..].to_vec(), n - 2)
+        );
+        whole.set_frame_keep(None);
+        assert_eq!(whole.frames().len(), 2);
+    }
+
+    #[test]
+    fn a_frame_dropped_from_the_log_in_flight_still_arrives() {
+        let (clock, panel, link) = recording_panel(CaptureOptions::default());
+        panel.set_frame_keep(Some(1));
+        panel.transmit(&clock, 0, 0, frame(86));
+        panel.transmit(&clock, 1, 1, frame(46));
+        assert_eq!(panel.frames_first(), 1);
+        assert_eq!(drain_arrivals(&clock, &panel), 2);
+        assert_eq!(panel.frames()[0].len, 60);
+        assert_eq!(panel.frames()[0].fate, FrameFate::Delivered { at: 10 });
+        assert_eq!(panel.link_stats(link).frames, [1, 1]);
     }
 
     /// Fires every delivery left, as the executor would.

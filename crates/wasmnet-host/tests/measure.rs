@@ -3,6 +3,9 @@
 //!
 //! * a snap length bounds a megabyte transfer's capture and frame log and changes nothing
 //!   else (journal, outcome, counters, costs), and recording off keeps only the headers;
+//! * a ring (a capture's `keep`, the frame log's bound) keeps exactly the newest packets and
+//!   records of the same transfer, says what it dropped, and changes nothing else; a split
+//!   network refuses one;
 //! * the counters read between runs, and a link's series, give exactly the traffic its
 //!   capture shows in each window;
 //! * a device's peak fuel per instant is the instant the workload puts it at, and equals what
@@ -38,11 +41,14 @@ const BUCKET: Nanos = 50 * MS;
 const RATE: u64 = 10_000_000;
 
 /// One fetch of `/big?n=bulk`, server and client on one link of 100 µs at `rate` bits per
-/// second (0: unlimited), every link recording with `capture` and keeping a series.
+/// second (0: unlimited), every link recording with `capture` and keeping a series, the frame
+/// log keeping the newest `frame_keep` records (every one with `None`).
 struct Fetch {
     outcome: String,
     journal: Vec<JournalEntry>,
     frames: Vec<FrameRecord>,
+    /// Every record the frame log made, kept or dropped.
+    frames_len: usize,
     pcap: Vec<u8>,
     /// The link's counters after `run_until(stop)`, for each stop.
     at_stops: Vec<LinkStats>,
@@ -51,10 +57,18 @@ struct Fetch {
     costs: Vec<(String, DeviceCost)>,
 }
 
-fn fetch(seed: u64, bulk: u64, rate: u64, capture: CaptureOptions, stops: &[Nanos]) -> Fetch {
+fn fetch(
+    seed: u64,
+    bulk: u64,
+    rate: u64,
+    capture: CaptureOptions,
+    frame_keep: Option<usize>,
+    stops: &[Nanos],
+) -> Fetch {
     let b = built();
     let mut network = Network::new(&b.host, seed);
     network.set_capture_defaults(capture);
+    network.set_frame_log_keep(frame_keep).unwrap();
     network.set_series_defaults(Some(SeriesOptions::new(BUCKET, 1_000)));
     let server = network
         .device_with_config(
@@ -103,6 +117,7 @@ fn fetch(seed: u64, bulk: u64, rate: u64, capture: CaptureOptions, stops: &[Nano
     Fetch {
         outcome: format!("{outcome:?}"),
         frames: network.frames(),
+        frames_len: network.records().frames_len(),
         pcap: network.pcap(link),
         at_stops,
         stats: network.link_stats(link),
@@ -122,9 +137,23 @@ fn meta(f: &FrameRecord) -> String {
 
 #[test]
 fn a_snap_length_bounds_a_megabyte_capture_and_changes_nothing_else() {
-    let whole = fetch(1, BULK, 0, CaptureOptions::default(), &[]);
-    let snapped = fetch(1, BULK, 0, CaptureOptions::default().snap_len(SNAP), &[]);
-    let off = fetch(1, BULK, 0, CaptureOptions::default().record(false), &[]);
+    let whole = fetch(1, BULK, 0, CaptureOptions::default(), None, &[]);
+    let snapped = fetch(
+        1,
+        BULK,
+        0,
+        CaptureOptions::default().snap_len(SNAP),
+        None,
+        &[],
+    );
+    let off = fetch(
+        1,
+        BULK,
+        0,
+        CaptureOptions::default().record(false),
+        None,
+        &[],
+    );
     for (label, run) in [("snapped", &snapped), ("off", &off)] {
         assert_eq!(run.outcome, whole.outcome, "{label}: outcome");
         assert!(run.journal == whole.journal, "{label}: the journals differ");
@@ -172,12 +201,73 @@ fn a_snap_length_bounds_a_megabyte_capture_and_changes_nothing_else() {
     assert_eq!(off.pcap, whole.pcap[..header]);
     assert!(off.frames.iter().all(|f| f.bytes.is_empty()));
 
-    let again = fetch(1, BULK, 0, CaptureOptions::default().snap_len(SNAP), &[]);
+    let again = fetch(
+        1,
+        BULK,
+        0,
+        CaptureOptions::default().snap_len(SNAP),
+        None,
+        &[],
+    );
     assert_eq!(
         again.pcap, snapped.pcap,
         "the same seed gives the same capture"
     );
     assert!(again.frames == snapped.frames && again.journal == snapped.journal);
+}
+
+#[test]
+fn a_ring_keeps_the_newest_records_of_a_megabyte_and_changes_nothing_else() {
+    const KEEP: u32 = 64;
+    const FRAME_KEEP: usize = 50;
+    let whole = fetch(1, BULK, 0, CaptureOptions::default(), None, &[]);
+    let ring = fetch(
+        1,
+        BULK,
+        0,
+        CaptureOptions::default().keep(KEEP),
+        Some(FRAME_KEEP),
+        &[],
+    );
+    assert_eq!(ring.outcome, whole.outcome);
+    assert!(ring.journal == whole.journal, "the journals differ");
+    assert_eq!(ring.stats, whole.stats, "counters");
+    assert_eq!(ring.series, whole.series, "series");
+    assert_eq!(ring.costs, whole.costs, "costs");
+    // The frame log: the newest FRAME_KEEP records, their indices and fates unchanged.
+    assert_eq!(ring.frames_len, whole.frames.len());
+    assert!(ring.frames[..] == whole.frames[whole.frames.len() - FRAME_KEEP..]);
+    // The capture: its header, the count of what each interface dropped, the newest KEEP
+    // packets byte for byte.
+    let (wc, rc) = (
+        pcap::parse(&whole.pcap).unwrap(),
+        pcap::parse(&ring.pcap).unwrap(),
+    );
+    let first = wc.packets.len() - KEEP as usize;
+    assert_eq!(rc.packets, wc.packets[first..]);
+    for (end, iface) in rc.interfaces.iter().enumerate() {
+        let dropped = wc.packets[..first]
+            .iter()
+            .filter(|p| p.interface == end as u32)
+            .count() as u64;
+        assert_eq!(iface.dropped, Some(dropped), "end {end}");
+    }
+    let header = pcap_header_len(&whole.pcap);
+    assert_eq!(ring.pcap[..header], whole.pcap[..header]);
+    assert!(
+        ring.pcap.len() < header + 2 * 40 + KEEP as usize * (32 + 1514 + 12),
+        "a capture of {} bytes",
+        ring.pcap.len()
+    );
+    let again = fetch(
+        1,
+        BULK,
+        0,
+        CaptureOptions::default().keep(KEEP),
+        Some(FRAME_KEEP),
+        &[],
+    );
+    assert!(again.pcap == ring.pcap && again.frames == ring.frames);
 }
 
 /// The bytes before the first Enhanced Packet Block.
@@ -208,7 +298,7 @@ fn captured(cap: &pcap::Capture, from: Option<Nanos>, to: Nanos) -> ([u64; 2], [
 
 #[test]
 fn counters_in_a_window_match_the_capture() {
-    let plain = fetch(2, BULK, RATE, CaptureOptions::default(), &[]);
+    let plain = fetch(2, BULK, RATE, CaptureOptions::default(), None, &[]);
     // Stops at the start, at four points across the transfer (from the first frame to the
     // last full-size frame, as the plain run shows them) and after it.
     let data: Vec<_> = plain.frames.iter().filter(|f| f.len > 1_000).collect();
@@ -218,7 +308,7 @@ fn counters_in_a_window_match_the_capture() {
         .into_iter()
         .chain([last + 10 * MS])
         .collect();
-    let run = fetch(2, BULK, RATE, CaptureOptions::default(), &stops);
+    let run = fetch(2, BULK, RATE, CaptureOptions::default(), None, &stops);
     assert_eq!(run.pcap, plain.pcap, "reading the counters changes nothing");
     let cap = pcap::parse(&run.pcap).unwrap();
     // Reads between runs, subtracted.
@@ -624,6 +714,24 @@ fn run_split(split: [&[&str]; 2], capture: CaptureOptions) -> sites::Merged {
         .collect();
     let names: Vec<String> = NAMES.iter().map(|n| (*n).to_owned()).collect();
     sites::merge([&records[0], &records[1]], &names, None).unwrap()
+}
+
+#[test]
+fn a_split_network_keeps_whole_records() {
+    let b = built();
+    let mut network = Network::new(&b.host, 11);
+    network.set_frame_log_keep(Some(10)).unwrap();
+    assert!(network.remote_device("sw").is_err(), "a bounded frame log");
+    network.set_frame_log_keep(None).unwrap();
+    network.set_capture_defaults(CaptureOptions::default().keep(10));
+    assert!(network.remote_device("sw").is_err(), "bounded captures");
+    network.set_capture_defaults(CaptureOptions::default());
+    network.remote_device("sw").unwrap();
+    assert!(network.set_frame_log_keep(Some(10)).is_err());
+    let bounded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        network.set_capture_defaults(CaptureOptions::default().keep(10))
+    }));
+    assert!(bounded.is_err(), "capture defaults with a keep");
 }
 
 #[test]

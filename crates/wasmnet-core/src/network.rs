@@ -287,9 +287,16 @@ impl LinkMut<'_> {
     /// Sets what its capture and frame log keep (`docs/design/links.md`): frame bytes or
     /// none, a snap length, and whether the capture header names the link's ends. Default: the
     /// network's ([`Network::set_capture_defaults`]). Set it before the first frame: the
-    /// capture header is written again then; once a packet was captured only `record`
-    /// changes.
+    /// capture header is written again then; once a packet was captured only `record` and
+    /// `keep` change.
+    ///
+    /// Panics if `capture` has a `keep` and the network is split: site sync merges every
+    /// site's whole captures.
     pub fn capture(self, capture: CaptureOptions) -> Self {
+        assert!(
+            capture.keep.is_none() || !self.panel.is_split(),
+            "a split (multi-site) network keeps its whole captures"
+        );
         self.panel.set_capture(self.id.0, capture);
         self
     }
@@ -2616,9 +2623,17 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     /// receiver's interface at arrival time. Timestamps are virtual nanoseconds. Frames dropped
     /// at transmit (link down, oversize, a full transmit queue) are not in it; lost ones (in
     /// flight when the link went down, or taken by its seeded loss) appear outbound only. What
-    /// it keeps of each frame follows the link's [`CaptureOptions`].
+    /// it keeps of each frame follows the link's [`CaptureOptions`]. A capture with a `keep`
+    /// holds its newest packets: after its header, one Interface Statistics Block per interface
+    /// that dropped packets says how many (`isb_osdrop`), then the packets kept.
     pub fn pcap(&self, link: LinkId) -> Vec<u8> {
         self.panel.pcap(link.0)
+    }
+
+    /// How many packets `link`'s capture dropped from its head ([`CaptureOptions::keep`]), per
+    /// end (0 = `a`): what the capture's Interface Statistics Blocks say.
+    pub fn capture_dropped(&self, link: LinkId) -> [u64; 2] {
+        self.panel.capture_dropped(link.0)
     }
 
     /// Sets the notes `link`'s capture carries ([`LinkMut::capture_notes`]), at any time:
@@ -2641,16 +2656,55 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     }
 
     /// Every transmission on a wired port so far, in transmit order, with its fate (its bytes
-    /// as its link's [`CaptureOptions`] keep them).
+    /// as its link's [`CaptureOptions`] keep them); with a bound
+    /// ([`set_frame_log_keep`](Self::set_frame_log_keep)), the newest that the frame log keeps.
     pub fn frames(&self) -> Vec<FrameRecord> {
         self.panel.frames()
+    }
+
+    /// Bounds the frame log (`docs/design/links.md`, "What a link records"): with `Some(n)` it
+    /// keeps the newest `n` records and drops the oldest as new ones come, so its memory stays
+    /// bounded however long the run; a record keeps its index ([`Records::frames_len`],
+    /// [`frames_dropped`](Self::frames_dropped)). With `None` (the default) it keeps every
+    /// record. It applies at once: a smaller bound drops the oldest records now. The bound
+    /// changes only what is kept: devices, deliveries, counters, captures and the journal are
+    /// the same under every bound.
+    ///
+    /// Refused ([`Error::Refused`]) on a split network: site sync merges every site's whole
+    /// frame log ([`remote_device`](Self::remote_device) refuses a network with a bound).
+    pub fn set_frame_log_keep(&mut self, keep: Option<usize>) -> Result<()> {
+        if keep.is_some() && self.panel.is_split() {
+            return Err(Error::Refused(
+                "a split (multi-site) network keeps its whole frame log".to_owned(),
+            ));
+        }
+        self.panel.set_frame_keep(keep);
+        Ok(())
+    }
+
+    /// The frame log's bound ([`set_frame_log_keep`](Self::set_frame_log_keep)).
+    pub fn frame_log_keep(&self) -> Option<usize> {
+        self.panel.frame_keep()
+    }
+
+    /// How many records the frame log dropped from its head: the index of the oldest record it
+    /// keeps ([`set_frame_log_keep`](Self::set_frame_log_keep)).
+    pub fn frames_dropped(&self) -> usize {
+        self.panel.frames_first()
     }
 
     /// What the captures and frame log of links created from now on keep
     /// (`docs/design/links.md`): links the builder wires and links created while the network
     /// runs (operator events, controllers' cables) alike. [`LinkMut::capture`] overrides it for
     /// one link. The default, [`CaptureOptions::default`], keeps everything and names nothing.
+    ///
+    /// Panics if `capture` has a `keep` and the network is split: site sync merges every site's
+    /// whole captures.
     pub fn set_capture_defaults(&mut self, capture: CaptureOptions) {
+        assert!(
+            capture.keep.is_none() || !self.panel.is_split(),
+            "a split (multi-site) network keeps its whole captures"
+        );
         let (_, series) = self.panel.defaults();
         self.panel.set_defaults(capture, series);
     }
@@ -2776,6 +2830,10 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     /// [`remote_device_with`](Self::remote_device_with) instead, so that every site's table
     /// lists it as its own site does.
     ///
+    /// Refused ([`Error::Refused`]) on a network whose frame log or captures are bounded
+    /// ([`set_frame_log_keep`](Self::set_frame_log_keep), [`CaptureOptions::keep`]): site sync
+    /// merges every site's whole records.
+    ///
     /// Embedder surface, unstable (multi-site runs, crate `wasmnet-sites`).
     pub fn remote_device(&mut self, name: &str) -> Result<DeviceId> {
         self.remote_device_with(name, DeviceConfig::new(), DeviceOptions::default())
@@ -2797,6 +2855,13 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     ) -> Result<DeviceId> {
         if self.devices.iter().any(|d| d.name == name) {
             return Err(Error::DuplicateDevice(name.to_owned()));
+        }
+        if self.panel.bounded() {
+            return Err(Error::Refused(
+                "a split (multi-site) network keeps its whole frame log and captures: this one \
+                 is bounded"
+                    .to_owned(),
+            ));
         }
         self.check_grant(name, &options, true)
             .map_err(Error::Refused)?;
@@ -3286,11 +3351,20 @@ impl Records {
         self.journal.tagged_entries_from(from)
     }
 
+    /// The index the next frame-log record will get: how many transmissions were recorded,
+    /// kept or dropped ([`Network::set_frame_log_keep`]).
     pub fn frames_len(&self) -> usize {
         self.panel.frames_len()
     }
 
-    /// Frame records `from..`, each with its tag.
+    /// The index of the oldest frame-log record kept: how many were dropped
+    /// ([`Network::frames_dropped`]).
+    pub fn frames_dropped(&self) -> usize {
+        self.panel.frames_first()
+    }
+
+    /// Frame records `from..`, each with its tag: those still kept, from the oldest kept if it
+    /// is later than `from` ([`frames_dropped`](Self::frames_dropped)).
     pub fn frames_from(&self, from: usize) -> Vec<(FrameRecord, Tag)> {
         self.panel.frames_from(from)
     }
