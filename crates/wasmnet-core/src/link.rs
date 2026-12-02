@@ -737,11 +737,17 @@ struct PanelState {
 }
 
 impl PanelState {
-    /// Appends a frame-log record, then keeps the newest `frame_keep`.
-    fn log_frame(&mut self, record: FrameRecord, tag: Tag) {
-        self.frames.push_back(record);
-        self.frame_tags.push_back(tag);
-        self.trim_frames();
+    /// Appends a frame-log record, then keeps the newest `frame_keep`; `None` (a frame log that
+    /// keeps nothing made none) only counts it.
+    fn log_frame(&mut self, record: Option<(FrameRecord, Tag)>) {
+        match record {
+            Some((record, tag)) => {
+                self.frames.push_back(record);
+                self.frame_tags.push_back(tag);
+                self.trim_frames();
+            }
+            None => self.frames_first += 1,
+        }
     }
 
     /// Drops the oldest frame-log records until at most `frame_keep` remain.
@@ -1584,7 +1590,15 @@ impl Panel {
             }
             return;
         }
-        let tag = clock.tag();
+        // A frame log that keeps nothing makes no record. The record's tag is still counted, so
+        // the tags of every other record do not depend on the frame log's bound.
+        let logs = s.frame_keep != Some(0) || peer_remote;
+        let tag = if logs {
+            Some(clock.tag())
+        } else {
+            clock.skip_tag();
+            None
+        };
         let seed = s.seed;
         let link = &mut s.links[link_id];
         let mut shaped = Shaped::Arrive(now.saturating_add(link.latency));
@@ -1611,21 +1625,24 @@ impl Panel {
             }
         };
         let lost = matches!(shaped, Shaped::Lost);
-        let record = FrameRecord {
-            link: LinkId(link_id),
-            from: link.port_ref(end),
-            to: link.port_ref(to_end),
-            sent_at: now,
-            fate: match drop_reason {
-                Some(reason) => FrameFate::Dropped(reason),
-                None if lost => FrameFate::Lost,
-                None => FrameFate::InFlight,
-            },
-            len: frame.len(),
-            bytes: link.kept(&frame),
-        };
+        let record = tag.map(|tag| {
+            let record = FrameRecord {
+                link: LinkId(link_id),
+                from: link.port_ref(end),
+                to: link.port_ref(to_end),
+                sent_at: now,
+                fate: match drop_reason {
+                    Some(reason) => FrameFate::Dropped(reason),
+                    None if lost => FrameFate::Lost,
+                    None => FrameFate::InFlight,
+                },
+                len: frame.len(),
+                bytes: link.kept(&frame),
+            };
+            (record, tag)
+        });
         if drop_reason.is_some() {
-            s.log_frame(record, tag);
+            s.log_frame(record);
             return;
         }
         link.tap(end, now, &frame, Direction::Outbound);
@@ -1642,12 +1659,15 @@ impl Panel {
             Shaped::Lost | Shaped::QueueFull => now,
         };
         let generation = link.generation;
-        let tap_bytes = (peer_remote && record_taps).then(|| record.bytes.clone());
-        s.log_frame(record, tag.clone());
+        let tap = record
+            .as_ref()
+            .filter(|_| peer_remote && record_taps)
+            .map(|(r, tag)| (r.bytes.clone(), tag.clone()));
+        s.log_frame(record);
         if peer_remote {
             // A WAN link: record this site's half of the capture (as the link keeps it) and
             // hand the frame to site sync, keyed exactly as a local delivery would be.
-            if let Some(bytes) = tap_bytes {
+            if let Some((bytes, tag)) = tap {
                 s.taps.push(Tap {
                     tag,
                     link: LinkId(link_id),
@@ -2397,6 +2417,48 @@ mod tests {
         assert_eq!(panel.frames()[0].len, 60);
         assert_eq!(panel.frames()[0].fate, FrameFate::Delivered { at: 10 });
         assert_eq!(panel.link_stats(link).frames, [1, 1]);
+    }
+
+    /// What one frame costs the panel (transmit and arrival), by what it records. A measure,
+    /// not a check: `cargo test --release -p wasmnet-core --lib frame_path_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn frame_path_cost() {
+        const N: usize = 200_000;
+        let cases: [(&str, CaptureOptions, Option<usize>); 4] = [
+            ("everything", CaptureOptions::default(), None),
+            (
+                "snap 160, rings",
+                CaptureOptions::default().snap_len(160).keep(4096),
+                Some(0),
+            ),
+            (
+                "record off, log keep 0",
+                CaptureOptions::default().record(false),
+                Some(0),
+            ),
+            (
+                "record off, log whole",
+                CaptureOptions::default().record(false),
+                None,
+            ),
+        ];
+        for (what, capture, keep) in cases {
+            let (clock, panel, _) = recording_panel(capture);
+            panel.set_frame_keep(keep);
+            let f = frame(486);
+            let t0 = std::time::Instant::now();
+            for i in 0..N {
+                clock.advance_to(i as Nanos * 100);
+                panel.transmit(&clock, 0, 0, f.clone());
+                drain_arrivals(&clock, &panel);
+            }
+            let ns = t0.elapsed().as_nanos() / N as u128;
+            println!(
+                "{what}: {ns} ns a frame ({} records kept)",
+                panel.frames().len()
+            );
+        }
     }
 
     /// Fires every delivery left, as the executor would.

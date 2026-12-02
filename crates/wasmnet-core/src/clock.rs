@@ -420,6 +420,12 @@ impl VirtualClock {
         }
     }
 
+    /// Counts a record that is not kept as [`tag`](Self::tag) would, without making its tag:
+    /// the tags of the records made after it are the same either way.
+    pub(crate) fn skip_tag(&self) {
+        self.state().ctx_records += 1;
+    }
+
     /// Queues a frame delivery at `at` (clamped to now).
     pub(crate) fn schedule_delivery(&self, at: Nanos, delivery: Delivery) {
         self.state().insert(at, Event::Deliver(delivery));
