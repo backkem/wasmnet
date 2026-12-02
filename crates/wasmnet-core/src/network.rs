@@ -31,7 +31,7 @@ use crate::link::{
     RemoteFrame, SyncError, Tap, Wire,
 };
 use crate::output::OutputCapture;
-use crate::{Error, Guard, Outcome, Result, SimConfig};
+use crate::{Error, Guard, Keep, Outcome, Result, SimConfig};
 use wasmnet_wire::MacAddr;
 
 /// A runtime backend: turns a component into a running network device.
@@ -285,16 +285,16 @@ impl LinkMut<'_> {
     }
 
     /// Sets what its capture and frame log keep (`docs/design/links.md`): frame bytes or
-    /// none, a snap length, and whether the capture header names the link's ends. Default: the
-    /// network's ([`Network::set_capture_defaults`]). Set it before the first frame: the
-    /// capture header is written again then; once a packet was captured only `record` and
-    /// `keep` change.
+    /// none, a snap length, whether the capture header names the link's ends, how many packets
+    /// the capture keeps and whether the link is in the frame log. Default: the network's
+    /// ([`Network::set_capture_defaults`]). While the network runs,
+    /// [`Network::set_capture`] does the same.
     ///
-    /// Panics if `capture` has a `keep` and the network is split: site sync merges every
-    /// site's whole captures.
+    /// Panics if `capture` keeps less than everything and the network is split: site sync
+    /// merges every site's whole records.
     pub fn capture(self, capture: CaptureOptions) -> Self {
         assert!(
-            capture.keep.is_none() || !self.panel.is_split(),
+            (!capture.keep.is_bounded() && capture.log) || !self.panel.is_split(),
             "a split (multi-site) network keeps its whole captures"
         );
         self.panel.set_capture(self.id.0, capture);
@@ -392,6 +392,12 @@ pub struct DeviceOptions {
     pub args: Vec<String>,
     /// Its environment variables, in this order, served by `wasi:cli/environment`.
     pub env: Vec<(String, String)>,
+    /// What its stdout and stderr keep, in bytes ([`Network::stdout`], [`Network::output_from`]):
+    /// every byte (up to [`crate::CAPTURE_LIMIT`], then a write is refused), the newest `n` or
+    /// none. Keeping fewer than all, no write is refused and every line is journalled (with
+    /// [`journal_stdio`](Self::journal_stdio)). `None`: the network's
+    /// ([`Network::set_output_defaults`]).
+    pub output: Option<Keep>,
     /// Options of the network's extensions, by type: where an embedder's grant of a capability
     /// its extension serves goes (embedder surface, unstable).
     pub ext: ExtOptions,
@@ -445,6 +451,12 @@ impl DeviceOptions {
     /// Sets [`memory`](Self::memory), in bytes.
     pub fn memory(mut self, bytes: u64) -> Self {
         self.memory = Some(bytes);
+        self
+    }
+
+    /// Sets [`output`](Self::output): a [`Keep`], or a number for the newest that many bytes.
+    pub fn output(mut self, keep: impl Into<Keep>) -> Self {
+        self.output = Some(keep.into());
         self
     }
 
@@ -595,6 +607,8 @@ pub struct Network<'r, R: Runtime + ?Sized> {
         String,
         std::result::Result<<R::Component as ToOwned>::Owned, String>,
     >,
+    /// What the output of devices created from now on keeps, unless their options say.
+    output_keep: Keep,
     /// How many components were compiled from supplied bytes.
     supplied_compiles: u64,
     /// The extensions' option and op parsers, by key (shared with the device table).
@@ -656,6 +670,7 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
             embedder_actions: std::collections::BTreeMap::new(),
             supplied: std::collections::BTreeMap::new(),
             supplied_compiles: 0,
+            output_keep: Keep::All,
             parsers: Arc::default(),
         };
         network.infra.set_parsers(network.parsers.clone());
@@ -1248,11 +1263,13 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
             e.device_setup(&setup, &mut ext);
         }
         let pipe = |stream| {
-            if options.journal_stdio {
+            let pipe = if options.journal_stdio {
                 OutputCapture::journalled(journal.clone(), self.clock.clone(), stream)
             } else {
                 OutputCapture::new()
-            }
+            };
+            pipe.set_keep(options.output.unwrap_or(self.output_keep));
+            pipe
         };
         let (stdout, stderr) =
             captures.unwrap_or_else(|| (pipe(Stream::Stdout), pipe(Stream::Stderr)));
@@ -2623,17 +2640,42 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     /// receiver's interface at arrival time. Timestamps are virtual nanoseconds. Frames dropped
     /// at transmit (link down, oversize, a full transmit queue) are not in it; lost ones (in
     /// flight when the link went down, or taken by its seeded loss) appear outbound only. What
-    /// it keeps of each frame follows the link's [`CaptureOptions`]. A capture with a `keep`
-    /// holds its newest packets: after its header, one Interface Statistics Block per interface
-    /// that dropped packets says how many (`isb_osdrop`), then the packets kept.
+    /// it keeps of each frame follows the link's [`CaptureOptions`]. A capture that keeps less
+    /// than every packet ([`CaptureOptions::keep`], or recording switched off for a while) is
+    /// its header, the packets it kept, and at its end an Interface Statistics Block per end
+    /// that counts what that end saw, took and dropped from the head
+    /// ([`capture_statistics`](Self::capture_statistics)).
     pub fn pcap(&self, link: LinkId) -> Vec<u8> {
         self.panel.pcap(link.0)
     }
 
-    /// How many packets `link`'s capture dropped from its head ([`CaptureOptions::keep`]), per
-    /// end (0 = `a`): what the capture's Interface Statistics Blocks say.
-    pub fn capture_dropped(&self, link: LinkId) -> [u64; 2] {
-        self.panel.capture_dropped(link.0)
+    /// What `link`'s capture counted, per end (0 = `a`): the packets the end saw (`received`),
+    /// those the capture took (`accepted`; none while it keeps nothing) and those it took and
+    /// then dropped from its head (`dropped`). What its statistics blocks say.
+    pub fn capture_statistics(&self, link: LinkId) -> [crate::pcap::InterfaceStatistics; 2] {
+        self.panel.capture_statistics(link.0)
+    }
+
+    /// Sets what `link` records from its next frame, at any time, also while the network runs
+    /// (between runs): [`LinkMut::capture`] for a link that already exists. Before its capture
+    /// takes a packet the header is written again; after that the snap length and names stay,
+    /// and `record`, `keep` and `log` change (a smaller `keep` drops the oldest packets now). It
+    /// changes what is recorded and nothing else: it is not an operator event and is not
+    /// journalled, so a run is the same whatever its recording does.
+    ///
+    /// Refused ([`Error::Refused`]) for a link the network does not have, and for a setting that
+    /// keeps less than everything on a split network.
+    pub fn set_capture(&mut self, link: LinkId, capture: CaptureOptions) -> Result<()> {
+        if link.0 >= self.panel.link_count() {
+            return Err(Error::Refused(format!("no link {}", link.0)));
+        }
+        if (capture.keep.is_bounded() || !capture.log) && self.panel.is_split() {
+            return Err(Error::Refused(
+                "a split (multi-site) network keeps its whole captures".to_owned(),
+            ));
+        }
+        self.panel.set_capture(link.0, capture);
+        Ok(())
     }
 
     /// Sets the notes `link`'s capture carries ([`LinkMut::capture_notes`]), at any time:
@@ -2656,24 +2698,26 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     }
 
     /// Every transmission on a wired port so far, in transmit order, with its fate (its bytes
-    /// as its link's [`CaptureOptions`] keep them); with a bound
-    /// ([`set_frame_log_keep`](Self::set_frame_log_keep)), the newest that the frame log keeps.
+    /// as its link's [`CaptureOptions`] keep them), on every link in the frame log
+    /// ([`CaptureOptions::log`]); with a bound ([`set_frame_log`](Self::set_frame_log)), those
+    /// it keeps.
     pub fn frames(&self) -> Vec<FrameRecord> {
         self.panel.frames()
     }
 
-    /// Bounds the frame log (`docs/design/links.md`, "What a link records"): with `Some(n)` it
-    /// keeps the newest `n` records and drops the oldest as new ones come, so its memory stays
-    /// bounded however long the run; a record keeps its index ([`Records::frames_len`],
-    /// [`frames_dropped`](Self::frames_dropped)). With `None` (the default) it keeps every
-    /// record. It applies at once: a smaller bound drops the oldest records now. The bound
-    /// changes only what is kept: devices, deliveries, counters, captures and the journal are
-    /// the same under every bound.
+    /// What the frame log keeps (`docs/design/links.md`, "What a network records"): every
+    /// record ([`Keep::All`], the default), the newest `n` (the oldest are dropped as new ones
+    /// come, so its memory stays bounded however long the run) or none ([`Keep::Nothing`]: no
+    /// record is made). A record keeps its index whatever is kept ([`Records::frames_len`],
+    /// [`frames_dropped`](Self::frames_dropped)). It applies at once, also while the network
+    /// runs: a smaller bound drops the oldest records now. It changes only what is kept:
+    /// devices, deliveries, counters, captures and the journal are the same under every bound,
+    /// and it is not journalled. A link leaves the frame log with [`CaptureOptions::log`].
     ///
     /// Refused ([`Error::Refused`]) on a split network: site sync merges every site's whole
     /// frame log ([`remote_device`](Self::remote_device) refuses a network with a bound).
-    pub fn set_frame_log_keep(&mut self, keep: Option<usize>) -> Result<()> {
-        if keep.is_some() && self.panel.is_split() {
+    pub fn set_frame_log(&mut self, keep: Keep) -> Result<()> {
+        if keep.is_bounded() && self.panel.is_split() {
             return Err(Error::Refused(
                 "a split (multi-site) network keeps its whole frame log".to_owned(),
             ));
@@ -2682,13 +2726,13 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
         Ok(())
     }
 
-    /// The frame log's bound ([`set_frame_log_keep`](Self::set_frame_log_keep)).
-    pub fn frame_log_keep(&self) -> Option<usize> {
+    /// What the frame log keeps ([`set_frame_log`](Self::set_frame_log)).
+    pub fn frame_log(&self) -> Keep {
         self.panel.frame_keep()
     }
 
-    /// How many records the frame log dropped from its head: the index of the oldest record it
-    /// keeps ([`set_frame_log_keep`](Self::set_frame_log_keep)).
+    /// How many records the frame log dropped from its head (or never made, keeping nothing):
+    /// the index of the oldest record it keeps ([`set_frame_log`](Self::set_frame_log)).
     pub fn frames_dropped(&self) -> usize {
         self.panel.frames_first()
     }
@@ -2698,11 +2742,11 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     /// runs (operator events, controllers' cables) alike. [`LinkMut::capture`] overrides it for
     /// one link. The default, [`CaptureOptions::default`], keeps everything and names nothing.
     ///
-    /// Panics if `capture` has a `keep` and the network is split: site sync merges every site's
-    /// whole captures.
+    /// Panics if `capture` keeps less than everything and the network is split: site sync
+    /// merges every site's whole records.
     pub fn set_capture_defaults(&mut self, capture: CaptureOptions) {
         assert!(
-            capture.keep.is_none() || !self.panel.is_split(),
+            (!capture.keep.is_bounded() && capture.log) || !self.panel.is_split(),
             "a split (multi-site) network keeps its whole captures"
         );
         let (_, series) = self.panel.defaults();
@@ -2750,31 +2794,101 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
         self.panel.dropped(device.0)
     }
 
-    /// Every `wasmnet:link/log` record so far, in call order, stamped with virtual time.
+    /// Every `wasmnet:link/log` record so far, in call order, stamped with virtual time (those
+    /// the journal keeps: [`set_journal`](Self::set_journal)).
     pub fn journal(&self) -> Vec<JournalEntry> {
         self.journal.entries()
     }
 
-    /// The journal from entry `from` on: what a live monitor has not taken yet.
+    /// The journal from entry `from` on: what a live monitor has not taken yet. With a ring,
+    /// those kept from `from` on; if `from` was dropped they start at
+    /// [`journal_first`](Self::journal_first), and the entries between were missed.
     pub fn journal_from(&self, from: usize) -> Vec<JournalEntry> {
         self.journal.entries_from(from)
     }
 
-    /// Records the journal discarded because it was full ([`crate::journal::MAX_ENTRIES`]).
+    /// Records the journal discarded because it was full ([`crate::journal::MAX_ENTRIES`]),
+    /// keeping every entry.
     pub fn journal_dropped(&self) -> u64 {
         self.journal.dropped()
     }
 
-    /// Everything the device wrote to stdout so far. Its lines are also in the journal,
-    /// time-stamped, if the device was created with [`DeviceOptions::journal_stdio`].
+    /// What the journal keeps (`docs/design/links.md`, "What a network records"): every entry
+    /// ([`Keep::All`], the default: up to [`crate::journal::MAX_ENTRIES`], then new ones are
+    /// dropped and counted, [`journal_dropped`](Self::journal_dropped)), the newest `n` (a
+    /// ring: the oldest are dropped, [`journal_first`](Self::journal_first)) or none. Each entry
+    /// keeps its index; a reader that takes the entries as they come ([`journal_from`] after
+    /// every run, the page binding's `onJournal`) sees every one, whatever is kept, so whatever
+    /// it counts or digests over them is the same. It applies at once, also while the network
+    /// runs, and is not journalled. The network's controllers see every entry either way.
+    ///
+    /// Refused ([`Error::Refused`]) for a bound on a split network: site sync merges every
+    /// site's whole journal.
+    ///
+    /// [`journal_from`]: Self::journal_from
+    pub fn set_journal(&mut self, keep: Keep) -> Result<()> {
+        if keep.is_bounded() && self.panel.is_split() {
+            return Err(Error::Refused(
+                "a split (multi-site) network keeps its whole journal".to_owned(),
+            ));
+        }
+        self.journal.set_keep(keep);
+        Ok(())
+    }
+
+    /// What the journal keeps ([`set_journal`](Self::set_journal)).
+    pub fn journal_keep(&self) -> Keep {
+        self.journal.keep()
+    }
+
+    /// The index of the oldest entry the journal keeps: how many it dropped from its head
+    /// (a ring, or a journal that keeps nothing).
+    pub fn journal_first(&self) -> usize {
+        self.journal.first()
+    }
+
+    /// What the device wrote to stdout so far: every byte, or those its [`Keep`] keeps
+    /// ([`DeviceOptions::output`]). Its lines are also in the journal, time-stamped, if the
+    /// device was created with [`DeviceOptions::journal_stdio`].
     pub fn stdout(&self, device: DeviceId) -> Vec<u8> {
         self.devices[device.0].stdout.contents()
     }
 
-    /// Everything the device wrote to stderr so far (time-stamped lines only with
-    /// [`DeviceOptions::journal_stdio`]; components should prefer the log import).
+    /// What the device wrote to stderr so far, as [`stdout`](Self::stdout) (time-stamped lines
+    /// only with [`DeviceOptions::journal_stdio`]; components should prefer the log import).
     pub fn stderr(&self, device: DeviceId) -> Vec<u8> {
         self.devices[device.0].stderr.contents()
+    }
+
+    /// The device's output (`stderr`: its stderr, else its stdout) from byte offset `from` of the
+    /// stream on, and the offset of the first byte answered: `from`, or the oldest byte kept if
+    /// `from` was dropped (the bytes between were missed). A reader that follows a device's raw
+    /// output (a terminal's screen) asks from where it stopped; each call copies only what is
+    /// new. The next offset is the returned one plus the bytes' length.
+    pub fn output_from(&self, device: DeviceId, stderr: bool, from: u64) -> (u64, Vec<u8>) {
+        let d = &self.devices[device.0];
+        if stderr { &d.stderr } else { &d.stdout }.contents_from(from)
+    }
+
+    /// What the output of devices created from now on keeps, unless their options say
+    /// ([`DeviceOptions::output`]): devices the embedder makes and those made while the network
+    /// runs (operator events, controllers) alike. Default [`Keep::All`].
+    pub fn set_output_defaults(&mut self, keep: Keep) {
+        self.output_keep = keep;
+    }
+
+    /// What the output of devices created from now on keeps
+    /// ([`set_output_defaults`](Self::set_output_defaults)).
+    pub fn output_defaults(&self) -> Keep {
+        self.output_keep
+    }
+
+    /// What `device`'s stdout and stderr keep from now on; a smaller bound drops their oldest
+    /// bytes at once. Not journalled; a device started again keeps it.
+    pub fn set_output(&mut self, device: DeviceId, keep: Keep) {
+        let d = &self.devices[device.0];
+        d.stdout.set_keep(keep);
+        d.stderr.set_keep(keep);
     }
 
     /// Reads the device's counters through its `wasmnet:link/counters` export, or `None` if the
@@ -2830,9 +2944,10 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     /// [`remote_device_with`](Self::remote_device_with) instead, so that every site's table
     /// lists it as its own site does.
     ///
-    /// Refused ([`Error::Refused`]) on a network whose frame log or captures are bounded
-    /// ([`set_frame_log_keep`](Self::set_frame_log_keep), [`CaptureOptions::keep`]): site sync
-    /// merges every site's whole records.
+    /// Refused ([`Error::Refused`]) on a network whose frame log, captures or journal keep less
+    /// than everything ([`set_frame_log`](Self::set_frame_log), [`CaptureOptions::keep`] and
+    /// [`CaptureOptions::log`], [`set_journal`](Self::set_journal)): site sync merges every
+    /// site's whole records.
     ///
     /// Embedder surface, unstable (multi-site runs, crate `wasmnet-sites`).
     pub fn remote_device(&mut self, name: &str) -> Result<DeviceId> {
@@ -2856,10 +2971,10 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
         if self.devices.iter().any(|d| d.name == name) {
             return Err(Error::DuplicateDevice(name.to_owned()));
         }
-        if self.panel.bounded() {
+        if self.panel.bounded() || self.journal.keep().is_bounded() {
             return Err(Error::Refused(
-                "a split (multi-site) network keeps its whole frame log and captures: this one \
-                 is bounded"
+                "a split (multi-site) network keeps its whole frame log, captures and journal: \
+                 this one is bounded"
                     .to_owned(),
             ));
         }
@@ -3342,17 +3457,25 @@ pub struct Records {
 }
 
 impl Records {
+    /// The index the next journal entry kept will get: every entry kept or dropped from the
+    /// head ([`Network::set_journal`]).
     pub fn journal_len(&self) -> usize {
         self.journal.len()
     }
 
-    /// Journal entries `from..`, each with its tag.
+    /// The index of the oldest journal entry kept ([`Network::journal_first`]).
+    pub fn journal_first(&self) -> usize {
+        self.journal.first()
+    }
+
+    /// Journal entries `from..`, each with its tag: those kept, from the oldest kept if it is
+    /// later than `from`.
     pub fn journal_from(&self, from: usize) -> Vec<(JournalEntry, Option<Tag>)> {
         self.journal.tagged_entries_from(from)
     }
 
     /// The index the next frame-log record will get: how many transmissions were recorded,
-    /// kept or dropped ([`Network::set_frame_log_keep`]).
+    /// kept or dropped ([`Network::set_frame_log`]).
     pub fn frames_len(&self) -> usize {
         self.panel.frames_len()
     }

@@ -2,11 +2,15 @@
 //!
 //! Devices call the sync `log.log`/`log.event` imports, and the host appends one [`JournalEntry`]
 //! per call, in call order. Because calls happen in causal-key order on one thread
-//! (`docs/design/event-order.md`), the journal is deterministic like everything else. It is bounded: past [`MAX_ENTRIES`] records the host
-//! keeps only a count of what it dropped.
+//! (`docs/design/event-order.md`), the journal is deterministic like everything else. It is
+//! bounded: keeping every entry (the default), past [`MAX_ENTRIES`] records the host keeps only
+//! a count of what it dropped; with a ring (`Network::set_journal`) it keeps the newest and
+//! counts the oldest it dropped, and each entry keeps its index.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::Keep;
 use crate::clock::{Nanos, Tag, VirtualClock};
 
 /// The journal keeps at most this many records per network.
@@ -111,7 +115,8 @@ pub(crate) struct Journal {
     clock: Option<VirtualClock>,
 }
 
-/// Sees every record the journal keeps, as it is appended, in the appending context.
+/// Sees every record made, as it is appended, in the appending context, whether or not the
+/// journal keeps it.
 pub(crate) type Observer = Arc<dyn Fn(&JournalEntry) + Send + Sync>;
 
 /// Sees every `wasmnet:link/log.event` call of a device, in the device's processing context,
@@ -120,11 +125,35 @@ pub(crate) type EventSink = Arc<dyn Fn(&JournalEntry) + Send + Sync>;
 
 #[derive(Default)]
 struct JournalState {
-    entries: Vec<JournalEntry>,
-    tags: Vec<Tag>,
+    /// The entries kept, oldest first; the first is entry `first` of every entry made.
+    entries: VecDeque<JournalEntry>,
+    tags: VecDeque<Tag>,
+    first: usize,
+    /// How many entries it keeps: with [`Keep::All`], up to [`MAX_ENTRIES`] and then none.
+    keep: Keep,
+    /// Entries refused once the journal held [`MAX_ENTRIES`] (keeping all).
     dropped: u64,
     observer: Option<Observer>,
     events: Option<EventSink>,
+}
+
+impl JournalState {
+    /// Whether the next entry is kept.
+    fn keeps(&self) -> bool {
+        match self.keep {
+            Keep::All => self.entries.len() < MAX_ENTRIES,
+            keep => !keep.is_nothing(),
+        }
+    }
+
+    /// Drops the oldest entries until `keep` holds.
+    fn trim(&mut self) {
+        while self.keep.over(self.entries.len()) {
+            self.entries.pop_front();
+            self.tags.pop_front();
+            self.first += 1;
+        }
+    }
 }
 
 impl Journal {
@@ -140,10 +169,26 @@ impl Journal {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Calls `observer` with every record kept from now on, right before it is appended (the
-    /// journal is not locked meanwhile, so the observer may read it).
+    /// Calls `observer` with every record made from now on, kept or not, right before it is
+    /// appended (the journal is not locked meanwhile, so the observer may read it).
     pub(crate) fn set_observer(&self, observer: Observer) {
         self.state().observer = Some(observer);
+    }
+
+    /// What the journal keeps from now on; a smaller bound drops the oldest entries at once.
+    pub(crate) fn set_keep(&self, keep: Keep) {
+        let mut s = self.state();
+        s.keep = keep;
+        s.trim();
+    }
+
+    pub(crate) fn keep(&self) -> Keep {
+        self.state().keep
+    }
+
+    /// The index of the oldest entry kept: the entries dropped from the head.
+    pub(crate) fn first(&self) -> usize {
+        self.state().first
     }
 
     /// Calls `sink` with every event a device journals through `wasmnet:link/log.event` from
@@ -152,54 +197,76 @@ impl Journal {
         self.state().events = Some(sink);
     }
 
+    /// Journals `entry`: the observer sees it whatever is kept, then it is kept, dropped from
+    /// the head later, or (keeping nothing, or past [`MAX_ENTRIES`] keeping all) only counted.
+    /// An entry not kept still counts its tag, so every other entry's tag is the same whatever
+    /// the journal keeps.
     pub(crate) fn push(&self, entry: JournalEntry) {
-        let tag = self.clock.as_ref().map(VirtualClock::tag);
         let (kept, observer) = {
             let s = self.state();
-            (s.entries.len() < MAX_ENTRIES, s.observer.clone())
+            (s.keeps(), s.observer.clone())
         };
-        if let Some(observe) = observer.filter(|_| kept) {
+        let tag = match &self.clock {
+            Some(clock) if kept => Some(clock.tag()),
+            Some(clock) => {
+                clock.skip_tag();
+                None
+            }
+            None => None,
+        };
+        if let Some(observe) = observer {
             observe(&entry);
         }
         let mut s = self.state();
         if kept {
-            s.entries.push(entry);
+            s.entries.push_back(entry);
             s.tags.extend(tag);
-        } else {
+            s.trim();
+        } else if s.keep == Keep::All {
             s.dropped += 1;
+        } else {
+            s.first += 1;
         }
     }
 
+    /// The entries kept, oldest first.
     pub(crate) fn entries(&self) -> Vec<JournalEntry> {
-        self.state().entries.clone()
+        self.state().entries.iter().cloned().collect()
     }
 
-    /// Entries `from..` (a live view's increment).
+    /// Entries `from..` (a live view's increment): those kept, from the oldest kept if it is
+    /// later than `from`.
     pub(crate) fn entries_from(&self, from: usize) -> Vec<JournalEntry> {
         let s = self.state();
-        s.entries.get(from..).map(<[_]>::to_vec).unwrap_or_default()
+        s.entries
+            .iter()
+            .skip(from.saturating_sub(s.first))
+            .cloned()
+            .collect()
     }
 
-    /// The tag of every entry (empty for a journal without a clock).
+    /// The tag of every entry kept (empty for a journal without a clock).
     pub(crate) fn tags(&self) -> Vec<Tag> {
-        self.state().tags.clone()
+        self.state().tags.iter().cloned().collect()
     }
 
     pub(crate) fn dropped(&self) -> u64 {
         self.state().dropped
     }
 
+    /// The index the next entry kept will get: every entry kept or dropped from the head.
     pub(crate) fn len(&self) -> usize {
-        self.state().entries.len()
+        let s = self.state();
+        s.first + s.entries.len()
     }
 
-    /// Entries `from..` with their tags.
+    /// Entries `from..` with their tags, as [`entries_from`](Self::entries_from).
     pub(crate) fn tagged_entries_from(&self, from: usize) -> Vec<(JournalEntry, Option<Tag>)> {
         let s = self.state();
         s.entries
             .iter()
             .enumerate()
-            .skip(from)
+            .skip(from.saturating_sub(s.first))
             .map(|(i, e)| (e.clone(), s.tags.get(i).cloned()))
             .collect()
     }
@@ -323,14 +390,86 @@ mod tests {
                 message: String::new(),
             },
         };
+        let observed = Arc::new(Mutex::new(0u64));
+        let seen = observed.clone();
+        j.set_observer(Arc::new(move |_| *seen.lock().unwrap() += 1));
         j.push(entry.clone());
         assert_eq!(j.entries(), std::slice::from_ref(&entry));
         assert_eq!(j.dropped(), 0);
-        // Up to the bound, then only counted.
+        // Up to the bound, then only counted; the observer sees every one.
         for _ in 1..MAX_ENTRIES + 3 {
             j.push(entry.clone());
         }
         assert_eq!(j.entries().len(), MAX_ENTRIES);
         assert_eq!(j.dropped(), 3);
+        assert_eq!(*observed.lock().unwrap(), MAX_ENTRIES as u64 + 3);
+    }
+
+    fn entry(n: usize) -> JournalEntry {
+        JournalEntry::new(
+            n as Nanos,
+            "d",
+            Record::Log {
+                level: Level::Info,
+                message: n.to_string(),
+            },
+        )
+    }
+
+    /// `n` entries into a journal with a clock that keeps `keep`, each read as it comes by a
+    /// reader that asks from where it stopped: the journal, and what the reader saw.
+    fn journalled(n: usize, keep: Keep) -> (Journal, Vec<(JournalEntry, Option<Tag>)>) {
+        let j = Journal::new(VirtualClock::new(std::time::Duration::ZERO));
+        j.set_keep(keep);
+        let mut read = Vec::new();
+        let mut next = 0;
+        for i in 0..n {
+            j.push(entry(i));
+            let fresh = j.tagged_entries_from(next);
+            next = j.len();
+            read.extend(fresh);
+        }
+        (j, read)
+    }
+
+    #[test]
+    fn a_ring_keeps_the_newest_with_their_indices_and_a_reader_sees_every_entry() {
+        let n = 10;
+        let (whole, all) = journalled(n, Keep::All);
+        assert_eq!((whole.len(), whole.first()), (n, 0));
+        for keep in [
+            Keep::Newest(3),
+            Keep::Newest(1),
+            Keep::Newest(0),
+            Keep::Nothing,
+        ] {
+            let (ring, read) = journalled(n, keep);
+            let kept = keep.limit().map_or(n, |k| k as usize);
+            // The newest, with their tags; every index counted.
+            assert_eq!(ring.entries(), whole.entries()[n - kept..], "{keep:?}");
+            assert_eq!(ring.tags(), whole.tags()[n - kept..], "{keep:?}");
+            assert_eq!((ring.len(), ring.first(), ring.dropped()), (n, n - kept, 0));
+            // A reader taking each entry as it comes sees every one (but those never kept),
+            // with the same tags: what it counts or digests is the whole journal's.
+            if kept > 0 {
+                assert_eq!(read, all, "{keep:?}");
+            }
+            // From an index already dropped: from the oldest kept.
+            assert_eq!(ring.entries_from(0), whole.entries()[n - kept..]);
+        }
+        // A smaller ring drops at once, and nothing drops everything: what is kept stays a run
+        // of consecutive indices.
+        let (j, _) = journalled(n, Keep::All);
+        j.set_keep(Keep::Newest(2));
+        assert_eq!(
+            (j.entries(), j.first()),
+            (whole.entries()[n - 2..].to_vec(), n - 2)
+        );
+        j.set_keep(Keep::Nothing);
+        j.push(entry(n));
+        assert_eq!((j.entries().len(), j.len(), j.first()), (0, n + 1, n + 1));
+        j.set_keep(Keep::All);
+        j.push(entry(n + 1));
+        assert_eq!(j.entries_from(n + 1), [entry(n + 1)]);
     }
 }

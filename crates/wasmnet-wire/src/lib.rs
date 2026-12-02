@@ -27,7 +27,7 @@ mod proptests;
 pub use duration::{format_duration, parse_duration};
 pub use ethernet::{EtherType, EthernetFrame, FrameError, VlanTag};
 pub use mac::{MacAddr, ParseMacError};
-pub use pcapng::{Direction, InterfaceId, PcapNgEncoder, PcapNgError};
+pub use pcapng::{Direction, InterfaceId, InterfaceStatistics, PcapNgEncoder, PcapNgError};
 
 #[cfg(test)]
 mod tests {

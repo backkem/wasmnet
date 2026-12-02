@@ -88,6 +88,7 @@ pub mod ext;
 pub mod infra;
 mod input;
 pub mod journal;
+mod keep;
 mod link;
 pub mod memory;
 mod network;
@@ -118,6 +119,7 @@ pub use ext::{
 pub use infra::{Infra, InfraEnd};
 pub use input::InputQueue;
 pub use journal::{JournalEnd, JournalEntry, Level, Record, Stream};
+pub use keep::Keep;
 pub use link::{
     CaptureOptions, DEFAULT_QUEUE, DropReason, FrameAction, FrameFate, FrameRecord, Impairments,
     LinkInfo, LinkKind, LinkStats, LinkTransition, PPM, PortInfo, RemoteArrival, RemoteFrame,

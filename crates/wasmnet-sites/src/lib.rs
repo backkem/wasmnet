@@ -1427,6 +1427,28 @@ pub fn merge(
                     let iface = *ifaces.get(t.end).ok_or(MergeError::BadTapEnd(t.end))?;
                     pcap.write_packet_prefix(iface, t.at, &t.bytes, t.len, dir)?;
                 }
+                // What each end saw and its capture did not take (recording off for a while):
+                // each site counted its own end's packets, so the counts add up, and the
+                // statistics blocks end the merged capture as they end the unsplit one.
+                let mut counts = [(0u64, 0u64, 0u64, 0u64); 2];
+                for s in sites {
+                    let Ok(c) = wasmnet_wire::pcap::parse(&s.links[j].2) else {
+                        continue;
+                    };
+                    for (n, i) in counts.iter_mut().zip(&c.interfaces) {
+                        let t = i.statistics;
+                        n.0 += t.received.unwrap_or(0);
+                        n.1 += t.accepted.unwrap_or(0);
+                        n.2 += t.dropped.unwrap_or(0);
+                        n.3 = n.3.max(i.statistics_at.unwrap_or(0));
+                    }
+                }
+                if counts.iter().any(|n| n.0 != n.1 || n.2 > 0) {
+                    for (iface, n) in ifaces.iter().zip(counts) {
+                        let stats = wasmnet_wire::InterfaceStatistics::new(n.0, n.1, n.2);
+                        pcap.write_interface_statistics(*iface, n.3, stats)?;
+                    }
+                }
                 links.push((stats, pcap.bytes().to_vec()));
                 link_infos.push(info.clone());
             }

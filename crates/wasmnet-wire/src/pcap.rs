@@ -17,6 +17,9 @@ use core::fmt;
 /// The direction of a packet relative to its capturing interface: what [`Packet::direction`]
 /// holds (the encoder's type, which it writes as `epb_flags`).
 pub use crate::pcapng::Direction;
+/// What an interface's statistics blocks say: what [`Interface::statistics`] holds (the
+/// encoder's type).
+pub use crate::pcapng::InterfaceStatistics;
 
 const SHB: u32 = 0x0A0D_0D0A;
 const IDB: u32 = 0x0000_0001;
@@ -45,11 +48,15 @@ pub struct Interface {
     pub description: Option<String>,
     /// `if_tsresol` (6 = microseconds when absent).
     pub tsresol: u8,
-    /// `isb_osdrop` of the interface's last Interface Statistics Block that has one: how many
-    /// of its packets the capture dropped. In a wasmnet link's capture that keeps only its
-    /// newest packets (`CaptureOptions::keep` in `wasmnet-core`), the packets dropped from its
-    /// head.
-    pub dropped: Option<u64>,
+    /// What the interface's Interface Statistics Blocks say, each count from the last block
+    /// that has it (`isb_ifrecv`, `isb_filteraccept`, `isb_osdrop`); none without a block. In
+    /// a wasmnet link's capture that does not keep every packet (`CaptureOptions::keep` in
+    /// `wasmnet-core`): the packets the end saw, those the capture took, and those it took and
+    /// then dropped from its head.
+    pub statistics: InterfaceStatistics,
+    /// The timestamp of its last Interface Statistics Block, if it has one (raw, in the
+    /// interface's `if_tsresol` units).
+    pub statistics_at: Option<u64>,
 }
 
 /// One Enhanced Packet Block.
@@ -289,11 +296,13 @@ fn parse_blocks(bytes: &[u8], header_only: bool) -> Result<Capture, PcapError> {
                 .interfaces
                 .push(parse_idb(body).map_err(|r| err(at, &r))?),
             ISB if !header_only => {
-                let isb = parse_isb(body, &cap.interfaces).map_err(|r| err(at, &r))?;
-                if let Some((i, dropped)) =
-                    isb.and_then(|(iface, d)| Some((cap.interfaces.get_mut(iface)?, d)))
-                {
-                    i.dropped = Some(dropped);
+                let (iface, ts, s) = parse_isb(body, &cap.interfaces).map_err(|r| err(at, &r))?;
+                if let Some(i) = cap.interfaces.get_mut(iface) {
+                    i.statistics_at = Some(ts);
+                    let t = &mut i.statistics;
+                    t.received = s.received.or(t.received);
+                    t.accepted = s.accepted.or(t.accepted);
+                    t.dropped = s.dropped.or(t.dropped);
                 }
             }
             EPB if header_only => break,
@@ -381,7 +390,8 @@ fn parse_idb(body: &[u8]) -> Result<Interface, String> {
         name: None,
         description: None,
         tsresol: 6,
-        dropped: None,
+        statistics: InterfaceStatistics::default(),
+        statistics_at: None,
     };
     for (code, value) in options(&body[8..])? {
         match code {
@@ -399,20 +409,32 @@ fn parse_idb(body: &[u8]) -> Result<Interface, String> {
     Ok(iface)
 }
 
-/// An Interface Statistics Block's interface and its `isb_osdrop`, if it has one.
-fn parse_isb(body: &[u8], interfaces: &[Interface]) -> Result<Option<(usize, u64)>, String> {
+/// An Interface Statistics Block's interface, its timestamp and the counts it gives
+/// (`isb_ifrecv`, `isb_filteraccept`, `isb_osdrop`; the others are skipped).
+fn parse_isb(
+    body: &[u8],
+    interfaces: &[Interface],
+) -> Result<(usize, u64, InterfaceStatistics), String> {
     let interface = le32(body, 0).ok_or("truncated ISB")? as usize;
     if interface >= interfaces.len() {
         return Err(format!("ISB refers to unknown interface {interface}"));
     }
-    let mut dropped = None;
+    let high = u64::from(le32(body, 4).ok_or("truncated ISB")?);
+    let low = u64::from(le32(body, 8).ok_or("truncated ISB")?);
+    let mut s = InterfaceStatistics::default();
     for (code, value) in options(body.get(12..).ok_or("truncated ISB")?)? {
-        if code == 7 {
-            let value: [u8; 8] = value.try_into().map_err(|_| "isb_osdrop must be 8 bytes")?;
-            dropped = Some(u64::from_le_bytes(value));
-        }
+        let slot = match code {
+            4 => &mut s.received,
+            6 => &mut s.accepted,
+            7 => &mut s.dropped,
+            _ => continue,
+        };
+        let value: [u8; 8] = value
+            .try_into()
+            .map_err(|_| format!("ISB option {code} must be 8 bytes"))?;
+        *slot = Some(u64::from_le_bytes(value));
     }
-    Ok(dropped.map(|d| (interface, d)))
+    Ok((interface, (high << 32) | low, s))
 }
 
 fn parse_epb(body: &[u8], interfaces: &[Interface]) -> Result<Packet, String> {
@@ -527,23 +549,40 @@ mod tests {
     }
 
     #[test]
-    fn statistics_say_how_many_packets_an_interface_dropped() {
+    fn statistics_say_what_an_interface_saw_took_and_dropped() {
         let mut enc = PcapNgEncoder::new("wasmnet").unwrap();
         let a = enc.add_ethernet_interface("a:0", 0).unwrap();
         let b = enc.add_ethernet_interface("b:0", 0).unwrap();
-        enc.write_interface_statistics(b, 7, 3).unwrap();
         enc.write_packet(a, 9, &[1, 2]).unwrap();
+        enc.write_interface_statistics(b, 9, InterfaceStatistics::new(10, 7, 3))
+            .unwrap();
+        // A later block with only some counts keeps the others.
+        let only_dropped = InterfaceStatistics {
+            dropped: Some(4),
+            ..InterfaceStatistics::default()
+        };
+        enc.write_interface_statistics(b, 9, only_dropped).unwrap();
         let cap = parse(enc.bytes()).unwrap();
-        assert_eq!(cap.interfaces[0].dropped, None);
-        assert_eq!(cap.interfaces[1].dropped, Some(3));
+        assert_eq!(cap.interfaces[0].statistics, InterfaceStatistics::default());
+        assert_eq!(
+            (
+                cap.interfaces[0].statistics_at,
+                cap.interfaces[1].statistics_at
+            ),
+            (None, Some(9))
+        );
+        assert_eq!(
+            cap.interfaces[1].statistics,
+            InterfaceStatistics::new(10, 7, 4)
+        );
         assert_eq!(cap.packets.len(), 1);
         // The header alone does not read statistics.
         assert_eq!(
-            parse_header(enc.bytes()).unwrap().interfaces[1].dropped,
-            None
+            parse_header(enc.bytes()).unwrap().interfaces[1].statistics,
+            InterfaceStatistics::default()
         );
         assert_eq!(
-            enc.write_interface_statistics(crate::InterfaceId(2), 0, 1),
+            enc.write_interface_statistics(crate::InterfaceId(2), 0, only_dropped),
             Err(crate::PcapNgError::UnknownInterface(2))
         );
         // An ISB of an interface the section does not have is an error.
@@ -566,7 +605,8 @@ mod tests {
             name: None,
             description: None,
             tsresol: 6,
-            dropped: None,
+            statistics: InterfaceStatistics::default(),
+            statistics_at: None,
         };
         let mut epb = vec![0u8; 12];
         epb.extend_from_slice(&u32::MAX.to_le_bytes());

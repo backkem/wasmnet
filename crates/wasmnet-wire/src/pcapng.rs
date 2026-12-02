@@ -25,9 +25,40 @@ const OPT_IF_NAME: u16 = 2;
 const OPT_IF_DESCRIPTION: u16 = 3;
 const OPT_IF_TSRESOL: u16 = 9;
 const OPT_EPB_FLAGS: u16 = 2;
+const OPT_ISB_IFRECV: u16 = 4;
+const OPT_ISB_FILTERACCEPT: u16 = 6;
 const OPT_ISB_OSDROP: u16 = 7;
 /// `if_tsresol` value: high bit clear, so the resolution is 10^-9 s.
 const TSRESOL_NANOS: u8 = 9;
+
+/// What an Interface Statistics Block says of its interface, from the start of the capture:
+/// each count is written as its option only when given.
+///
+/// A capture that does not keep every packet it is handed reads as a capture system would
+/// report it: `received` packets reached the interface, the filter took `accepted` of them
+/// (a capture switched off takes none while it is off), and `dropped` of those were taken and
+/// then not kept (the oldest of a capture that keeps only its newest packets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct InterfaceStatistics {
+    /// `isb_ifrecv`: packets that reached the interface.
+    pub received: Option<u64>,
+    /// `isb_filteraccept`: packets the capture took.
+    pub accepted: Option<u64>,
+    /// `isb_osdrop`: packets the capture took and did not keep.
+    pub dropped: Option<u64>,
+}
+
+impl InterfaceStatistics {
+    /// All three counts.
+    pub const fn new(received: u64, accepted: u64, dropped: u64) -> Self {
+        Self {
+            received: Some(received),
+            accepted: Some(accepted),
+            dropped: Some(dropped),
+        }
+    }
+}
 
 /// Index of an interface within the section, in the order interfaces were added.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -222,15 +253,14 @@ impl PcapNgEncoder {
         })
     }
 
-    /// Appends an Interface Statistics Block for `iface` at `timestamp_ns` whose `isb_osdrop`
-    /// says that the capture dropped `dropped` of the interface's packets: packets it took and
-    /// did not keep, such as the oldest of a capture that keeps only its newest packets.
-    /// Wireshark shows the count as the interface's dropped packets.
+    /// Appends an Interface Statistics Block for `iface` at `timestamp_ns` with its counts
+    /// ([`InterfaceStatistics`]: `isb_ifrecv`, `isb_filteraccept`, `isb_osdrop`, in that
+    /// order). Wireshark shows them in the interface's statistics (received, dropped).
     pub fn write_interface_statistics(
         &mut self,
         iface: InterfaceId,
         timestamp_ns: u64,
-        dropped: u64,
+        stats: InterfaceStatistics,
     ) -> Result<(), PcapNgError> {
         if iface.0 as usize >= self.snaplens.len() {
             return Err(PcapNgError::UnknownInterface(iface.0));
@@ -240,7 +270,15 @@ impl PcapNgEncoder {
             put_u32(b, (timestamp_ns >> 32) as u32);
             put_u32(b, timestamp_ns as u32);
             let mut opts = Options::new(b);
-            opts.add(OPT_ISB_OSDROP, &dropped.to_le_bytes())?;
+            for (code, n) in [
+                (OPT_ISB_IFRECV, stats.received),
+                (OPT_ISB_FILTERACCEPT, stats.accepted),
+                (OPT_ISB_OSDROP, stats.dropped),
+            ] {
+                if let Some(n) = n {
+                    opts.add(code, &n.to_le_bytes())?;
+                }
+            }
             opts.finish();
             Ok(())
         })
