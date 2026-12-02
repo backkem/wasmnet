@@ -41,7 +41,8 @@ read results back the same way.
 A device's options also grant `wasmnet:infra` (`infra: true`, with `infraPrefix`,
 `infraCascade`, `infraMaxDevices`, `infraSupply`): its calls are served by the simulator, as
 natively. `setCatalog([...])` names the components controllers may create (keys of
-`components`); the page instantiates them when the network asks, also while it runs (JSPI).
+`components`, or added later with `addComponent(key, source)`, which a `reset` keeps); the page
+instantiates them when the network asks, also while it runs (JSPI).
 `setSupplyAdmission([...])` admits components controllers supply, which run from a component
 with the same `digest`, or from `NetworkOptions.supply`. A `ComponentSource`'s `imports` let the
 simulator refuse an ungranted `wasmnet:infra` importer before it is instantiated. What the

@@ -23,7 +23,7 @@ export interface Init {
   seed: string;
   simulator: WebAssembly.Module;
   components: Record<string, ComponentSource>;
-  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded';
+  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'added' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded';
 }
 
 export interface Done {
@@ -258,6 +258,11 @@ serveRun<Init, Done>(async (init, ctx) => {
     const t0 = performance.now();
     // The networks after the first take the next seed: a fresh page at that seed is the reference.
     const notes = await sequence(net, BigInt(init.seed) + 1n);
+    return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
+  }
+  if (init.scenario === 'added') {
+    const t0 = performance.now();
+    const notes = await added(net, init.components, BigInt(init.seed));
     return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
   }
   if (init.scenario === 'frames' || init.scenario === 'frames-suspending') {
@@ -594,7 +599,7 @@ async function diskCost(net: Network): Promise<{ outcome: unknown; notes: Record
 }
 
 /** The network of examples/http.rs (with `controls`: the server's arguments and environment in its page; `clientConfig`: more of the client's config). */
-async function example(net: Network, controls: boolean, clientConfig: Record<string, string> = {}): Promise<{ sw: Device; server: Device }> {
+async function example(net: Network, controls: boolean, clientConfig: Record<string, string> = {}, clientComponent = 'node-http-get'): Promise<{ sw: Device; server: Device }> {
   const sw = await net.device('sw', 'switch', { ports: '4' });
   const page: Record<string, string> = controls ? { 'app.http-server.route.e.path': '/', 'app.http-server.route.e.body': '{args}|{env:GREETING}' } : {};
   const server = await net.device(
@@ -608,7 +613,7 @@ async function example(net: Network, controls: boolean, clientConfig: Record<str
     },
     controls ? { args: ['-v', 'two words'], env: [['GREETING', 'hello from the tab']] } : {},
   );
-  const client = await net.device('client', 'node-http-get', {
+  const client = await net.device('client', clientComponent, {
     mac: '02:00:00:00:00:02',
     ipv4: '10.0.0.2/24',
     'hosts.web': '10.0.0.1',
@@ -661,6 +666,39 @@ async function sequence(net: Network, seed: bigint): Promise<Record<string, stri
     await example(net, false);
     const outcome = await net.run();
     notes[label] = records(net, outcome);
+  }
+  return notes;
+}
+
+/**
+ * The `added` scenario: a component added after `create` (`addComponent`), as a page adds one
+ * it fetches only when it is wanted. A device from a key not known yet is refused; after
+ * `addComponent` the example's client is made from the added key, and again after a `reset`
+ * (which keeps it); a key already known is refused. Each network is at `seed`, and the last one
+ * makes the client from its usual key: the page test compares the three.
+ */
+async function added(net: Network, components: Record<string, ComponentSource>, seed: bigint): Promise<Record<string, string>> {
+  const notes: Record<string, string> = {};
+  try {
+    await net.device('early', 'later-client', {});
+    notes.early = 'made';
+  } catch (err) {
+    notes.early = err instanceof Error ? err.message : String(err);
+  }
+  net.reset(seed);
+  net.addComponent('later-client', components['node-http-get']!);
+  for (const key of ['later-client', 'node-http-get']) {
+    try {
+      net.addComponent(key, components['node-http-get']!);
+      notes[`again ${key}`] = 'added';
+    } catch (err) {
+      notes[`again ${key}`] = err instanceof Error ? err.message : String(err);
+    }
+  }
+  for (const [label, client] of [['added', 'later-client'], ['after reset', 'later-client'], ['usual', 'node-http-get']] as const) {
+    if (label !== 'added') net.reset(seed);
+    await example(net, false, {}, client);
+    notes[label] = records(net, await net.run());
   }
   return notes;
 }

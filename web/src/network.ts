@@ -393,8 +393,8 @@ export class Network {
    * controllers supplied); its guests'
    * pending work never reaches the new one (their timers and waits are dropped, a stdin read ends,
    * a call of theirs is refused). What belongs to the module instance stays: the simulator, the
-   * installer and the embedder's own state in it, `NetworkOptions` and the components' compiled
-   * modules. Refused while a network call runs (a step, a device being added): finish the run
+   * installer and the embedder's own state in it, `NetworkOptions`, the components `addComponent`
+   * added and the components' compiled modules. Refused while a network call runs (a step, a device being added): finish the run
    * first. An embedder's own export does the same with `wasmnet_web::install::new_network`.
    */
   reset(seed: bigint | number): void {
@@ -1165,6 +1165,20 @@ export class Network {
       throw new Error(this.resultText());
     }
     return { index: got, name, port: (port) => ({ device: got, port }) };
+  }
+
+  /**
+   * Adds a component devices can be made from under `key`, after `create`: for a component the
+   * page fetches only when it is wanted (a heavy device a visitor asks for). From then on it is
+   * one of the components `NetworkOptions.components` named: `device()` and the catalog
+   * (`setCatalog`) take its key, and a `reset` keeps it. Refused for a key already known (one of
+   * `options.components`, one added before, or a supplied component's digest): what a device was
+   * made from does not change under it.
+   */
+  addComponent(key: string, source: ComponentSource): void {
+    if (key in this.sources || key in this.components) throw new Error(`a component ${key} is already known`);
+    this.components[key] = source;
+    this.sources[key] = source;
   }
 
   /**

@@ -67,7 +67,9 @@ message; the simulator applies them as the native host does.
 
 The same import adds a device while the network runs: when an operator event or a controller
 (`apply`, `start`) asks for one in the middle of a step, there is no instance waiting, so the
-page instantiates the component the simulator names (a key of `NetworkOptions.components`, the
+page instantiates the component the simulator names (a key of `NetworkOptions.components`, or one
+`Network.addComponent(key, source)` added since, for a component the page fetches only when it
+is wanted; the
 same name the core's catalog uses) for the index it gives. `js_instantiate` is a JSPI
 `Suspending` import, and the exports that may reach it (`wn_add_device`, `wn_step`, `wn_finish`,
 `wn_command`, `wn_counters`) are `promising`: the step waits while the page loads the
@@ -424,7 +426,7 @@ export runs (a step, a device being added, an embedder's export inside `with_net
 |---|---|
 | the core network: devices, links, journal, captures, operator events and their states, the device table, the extensions' state (the installer adds them again), the catalog, the supply admission and the components controllers supplied | the module, the installer, the embedder's own state in the module |
 | the registry: each device's clock, entropy, config, stdin queue, timers, waits and async calls | the runtime of each earlier network, empty (about a hundred bytes each: the simulator borrows its runtime for its whole life) |
-| in the page: the device instances, the instance waiting to be claimed, timers, waits, stdin reads, the journal cursor, the interfaces read, the sources of supplied components | in the page: `NetworkOptions` (the components and their compiled core modules, the import modules, the hooks), the kit's event loop and jco's runtime |
+| in the page: the device instances, the instance waiting to be claimed, timers, waits, stdin reads, the journal cursor, the interfaces read, the sources of supplied components | in the page: `NetworkOptions` (the components and their compiled core modules, the import modules, the hooks), the components `addComponent` added, the kit's event loop and jco's runtime |
 
 **Nothing of the old network reaches the next one.** Device indices start at 0 again, so a late
 call of an old guest would name a device of the new network. The binding numbers its networks

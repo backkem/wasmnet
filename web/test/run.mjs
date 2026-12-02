@@ -349,6 +349,19 @@ await step('networks in sequence: a network replaced in mid-run leaves no trace,
   return { replacedAfter: Number(r.notes.before), entries: fresh.journal.length, links: fresh.links.length };
 });
 
+await step('a component added after create: refused before, a device from it after, and kept by a reset; the same run as from its usual key', async () => {
+  const r = (await page.evaluate(() => window.wasmnetScenario('added', '9'))).notes;
+  if (!r.early.includes('no component later-client')) throw new Error(`a device from a key not added yet: ${r.early}`);
+  for (const key of ['later-client', 'node-http-get']) {
+    if (!r[`again ${key}`].includes('already known')) throw new Error(`adding ${key} again: ${r[`again ${key}`]}`);
+  }
+  if (!r.usual.includes('http-get-done')) throw new Error(`the example's client did not finish: ${r.usual.slice(0, 200)}`);
+  for (const label of ['added', 'after reset']) {
+    if (r[label] !== r.usual) throw new Error(`the run with the client from the added key (${label}) differs: ${firstDifference(r[label], r.usual)}`);
+  }
+  return { entries: JSON.parse(r.usual).journal.length };
+});
+
 await step("networks in sequence from an embedder's own export: a seed it computed, devices added from Rust, steps with a wait in its own Suspending import", async () => {
   const r = await page.evaluate(() => window.wasmnetScenario('pad-sequence', '5'));
   const fresh = await page.evaluate((seed) => window.wasmnetScenario('pad-fresh', seed), r.notes.seed);
