@@ -23,7 +23,7 @@ export interface Init {
   seed: string;
   simulator: WebAssembly.Module;
   components: Record<string, ComponentSource>;
-  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends';
+  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded';
 }
 
 export interface Done {
@@ -263,6 +263,11 @@ serveRun<Init, Done>(async (init, ctx) => {
   if (init.scenario === 'frames' || init.scenario === 'frames-suspending') {
     const notes = await frames(net, init.scenario === 'frames' ? 'switch' : 'switch-suspending');
     return { outcome: {} as Outcome, links: [], ms: Number(notes.ms), notes };
+  }
+  if (init.scenario === 'bounded' || init.scenario === 'unbounded') {
+    const t0 = performance.now();
+    const notes = await bounded(net, init.scenario === 'bounded');
+    return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
   }
   if (init.scenario === 'device-clock' || init.scenario === 'device-suspends') {
     const t0 = performance.now();
@@ -739,6 +744,72 @@ async function frames(net: Network, switchComponent: string): Promise<Record<str
     ms: ms.toFixed(0),
     framesPerSecond: ((n / ms) * 1000).toFixed(0),
     done: done && done.record === 'event' ? done.fields.map(([k, v]) => `${k}=${v}`).join(' ') : '',
+  };
+}
+
+/** A pcap-ng capture's packets per interface, and what its Interface Statistics Blocks say each dropped (`isb_osdrop`). */
+function packetsAndDrops(pcap: Uint8Array): { kept: number[]; dropped: number[] } {
+  const view = new DataView(pcap.buffer, pcap.byteOffset, pcap.byteLength);
+  const kept = [0, 0];
+  const dropped = [0, 0];
+  for (let at = 0; at + 12 <= pcap.byteLength; ) {
+    const type = view.getUint32(at, true);
+    const len = view.getUint32(at + 4, true);
+    if (len < 12 || at + len > pcap.byteLength) break;
+    const iface = view.getUint32(at + 8, true);
+    if (type === 6 && iface < 2) kept[iface]! += 1;
+    // An ISB: interface, timestamp, then its options; `isb_osdrop` is option 7, a u64.
+    for (let o = at + 20; type === 5 && o + 4 <= at + len - 4; ) {
+      const code = view.getUint16(o, true);
+      const olen = view.getUint16(o + 2, true);
+      if (code === 0) break;
+      if (code === 7 && olen === 8 && iface < 2) dropped[iface] = Number(view.getBigUint64(o + 4, true));
+      o += 4 + Math.ceil(olen / 4) * 4;
+    }
+    at += len;
+  }
+  return { kept, dropped };
+}
+
+/**
+ * The `bounded` and `unbounded` scenarios: a long, frame-heavy run (twelve 500 kB fetches
+ * through the switch, some 12,000 frames), its memory read every 20 ms of virtual time. Bounded,
+ * every link keeps the first 128 bytes of its newest 512 packets and the frame log its newest
+ * 1,024 records (`setCaptureDefaults`, `setFrameLogKeep`), set before the links are made: the
+ * simulator's memory stops growing once they are full. Reports the memory samples, each link's
+ * packets kept and dropped per interface, and a digest of the journal.
+ */
+async function bounded(net: Network, bound: boolean): Promise<Record<string, string>> {
+  if (bound) {
+    net.setCaptureDefaults({ snapLen: 128, keep: 512 });
+    net.setFrameLogKeep(1024);
+  }
+  const sw = await net.device('sw', 'switch', { ports: '4' });
+  const server = await net.device('server', 'node-http-server', { mac: '02:00:00:00:00:01', ipv4: '10.0.0.1/24', 'app.http-server.listen': '0.0.0.0:80' });
+  const client = await net.device('client', 'node-http-get', {
+    mac: '02:00:00:00:00:02',
+    ipv4: '10.0.0.2/24',
+    'hosts.web': '10.0.0.1',
+    'app.http-get.urls': Array.from({ length: 12 }, () => 'http://web/big?n=500000').join(','),
+    'app.http-get.start': '1ms',
+  });
+  net.link(server.port(0), sw.port(1), 150_000n);
+  net.link(client.port(0), sw.port(2), 100_000n);
+  const memory = () => (net as unknown as { x: { memory: WebAssembly.Memory } }).x.memory.buffer.byteLength;
+  const samples: number[] = [];
+  for (let at = 20_000_000n; ; at += 20_000_000n) {
+    const outcome = await net.run({ deadline: at });
+    samples.push(memory());
+    if (outcome.kind !== 'deadline') break;
+  }
+  const journal = JSON.stringify(net.journal(), (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
+  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(journal)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const done = net.journal().filter((e) => e.record === 'event' && e.kind === 'http-get-done').length;
+  return {
+    samples: JSON.stringify(samples),
+    links: JSON.stringify(net.links().map((l) => packetsAndDrops(net.pcap(l)))),
+    journal: digest,
+    done: String(done),
   };
 }
 
