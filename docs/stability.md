@@ -36,7 +36,9 @@ embedder surface with the rest of the `Runtime` contract. `Runtime::Component` m
 reports for measuring it (`crates/wasmnet-host/tests/measure.rs`): `DeviceCost` with its peak
 fuel per instant, `Network::link_stats` read between runs with `LinkStats::since` and `add`, a
 link's series (`SeriesOptions`, `Network::link_series`), and what links record
-(`CaptureOptions`, `Network::set_capture_defaults`, `LinkMut::capture`, `FrameRecord::len`) with
+(`CaptureOptions` with its `keep`, `Network::set_capture_defaults`, `LinkMut::capture`,
+`FrameRecord::len`, `Network::capture_dropped`, `pcap::Interface::dropped`, and the frame log's
+bound: `Network::set_frame_log_keep`, `frame_log_keep`, `frames_dropped`) with
 the `wasmnet-link-end/1` end descriptions (`pcap::LinkEnd`) and the notes a capture carries
 (`LinkMut::capture_notes`, `Network::set_capture_notes`, `LinkInfo::capture_notes`,
 `pcap::Capture::comments`, `pcap::check_notes`) ([design/links.md](design/links.md)). So are

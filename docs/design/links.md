@@ -149,12 +149,37 @@ nothing, so a network that sets no option records exactly the bytes it always di
   device removed and added again gets new links with new names (`-2`, ...), but their captures
   name the same `device`, so a tool joins them by it and orders them by `created-at`. Off by
   default: it adds options to the header, so turning it on changes the capture's bytes.
+- **`keep`**: the capture keeps only its newest `keep` packets (a frame that arrives is two
+  packets, the sender's outbound one and the receiver's inbound one) and drops the oldest as
+  new ones come, so it stays bounded however long the run: a ring. A capture that dropped
+  packets is still one valid pcap-ng file: its section and interface blocks, then an Interface
+  Statistics Block for each interface that dropped any (`isb_osdrop` the count, the timestamp
+  the newest dropped packet's; Wireshark shows the count as the interface's dropped packets,
+  `pcap::Interface::dropped` reads it), then the packets kept, byte for byte as the whole
+  capture has them. `Network::capture_dropped` gives the counts too. Without drops the bytes
+  are the whole capture's. Default `None`: every packet.
+
+The frame log has a bound of its own, for the whole network: `Network::set_frame_log_keep`
+keeps its newest records and drops the oldest. A record keeps its index:
+`Records::frames_len` counts every record made, `Network::frames_dropped` is the index of the
+oldest kept, and `Records::frames_from(i)` answers the records kept from index `i` on (from
+the oldest kept, if `i` was dropped). A record dropped while its frame is in flight is not
+brought back; the frame arrives all the same. Default `None`: every record. The two bounds are apart because
+they serve apart: a tool that reads captures needs no frame log, and one that reads the frame
+log no capture. Every transmission on an Ethernet link adds a record, whatever its capture
+keeps, so a long run that reads neither bounds both. `set_capture_defaults` is what reaches
+the links that devices create while the network runs (a controller's cables through
+`wasmnet:infra`), which the embedder cannot set one by one.
 
 Only the records change: devices get whole frames, counters count whole frames, and the
-journal, the outcome and every device's costs are the same under every option
-(`crates/wasmnet-host/tests/measure.rs`). Set the options before a link's first frame: its
-header is written again then; once it holds a packet, only `record` still changes. Cables have
-neither a capture nor a frame log, so the options do not concern them.
+journal, the outcome and every device's costs are the same under every option and bound
+(`crates/wasmnet-host/tests/measure.rs`); the same seed keeps the same bytes. Set the options
+before a link's first frame: its header is written again then; once it holds a packet, only
+`record` and `keep` still change (a smaller `keep` drops the oldest packets at once). Cables
+have neither a capture nor a frame log, so the options do not concern them. A split network
+keeps whole records, because site sync merges every site's whole frame log and captures:
+`Network::remote_device` refuses a network with a bound, `set_frame_log_keep` refuses a split
+network, and a capture `keep` set on one panics.
 
 ### Notes in a capture
 

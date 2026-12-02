@@ -182,6 +182,16 @@ after every poll of its actor (`MemoryBudget::observe`). What differs from wasmt
 - `DeviceCost::memory` and `peak_memory` are the measured sizes (they include the memory jco's
   own shims allocate, which wasmtime does not have).
 
+The simulator's own memory is the module's one linear memory, which never shrinks. What grows
+in it with virtual time is the records: every link's capture, the frame log (a record per
+transmission, on every Ethernet link, whatever its capture keeps), the journal (bounded at
+`MAX_ENTRIES`) and each device's output (bounded at `CAPTURE_LIMIT`). A page that runs for
+long bounds the first two as a native embedder would: `Network.setCaptureDefaults({ keep })`
+for every link made from then on, the links its devices make through `wasmnet:infra` included,
+and `Network.setFrameLogKeep(n)` ([links.md](links.md#what-a-link-records)). The page test's
+step "a bounded run's records stay flat" runs a busy network with both and checks that the
+module's memory stops growing.
+
 ## Stdin
 
 `Op::Stdin` (and `StdinNamed`) queue bytes in the device's core `InputQueue`, as natively, and

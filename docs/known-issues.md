@@ -6,11 +6,13 @@ here so that nobody has to find these the hard way. Each entry names where the c
 ## The simulator
 
 - **Recording is unbounded by default.** Unless a link's `CaptureOptions` say otherwise, every
-  frame that crosses it is kept whole in the frame log and in its pcap encoder
-  (`crates/wasmnet-core/src/link.rs`). A snap length bounds the bytes kept per frame and
-  recording off keeps none ([design/links.md](design/links.md#what-a-link-records)), but the
-  frame log still adds one fixed-size record per transmission, and captures are only held in
-  memory (nothing streams them out). The journal and captured stdio have caps.
+  frame that crosses it is kept whole in the frame log and in its capture
+  (`crates/wasmnet-core/src/link.rs`). A snap length bounds the bytes kept per frame, recording
+  off keeps none, and a capture's `keep` and `Network::set_frame_log_keep` keep only the newest
+  packets and records ([design/links.md](design/links.md#what-a-link-records)); all of them are
+  opt-in, so a long run that sets none grows with its traffic. Captures are only held in memory
+  (nothing streams them out). The journal and captured stdio have caps, past which the journal
+  drops new records and a device's output is refused.
 - **A memory limit is opt-in, and checked late in a browser.** `DeviceOptions::memory` (or a
   spec's `memory`) bounds a device's linear memory; a device without one may allocate as much as
   its runtime lets it. Wasmtime refuses the growth that would pass the limit, at the growing
