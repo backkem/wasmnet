@@ -324,6 +324,18 @@ export interface Impairments {
   jitter?: number | bigint;
 }
 
+/**
+ * What a link's capture keeps (the core's `CaptureOptions`): frame bytes or none, the first
+ * `snapLen` bytes of each frame, the ends named in its header, and with `keep` only its newest
+ * `keep` packets (absent: every packet).
+ */
+export interface CaptureOptions {
+  record?: boolean;
+  snapLen?: number;
+  nameEnds?: boolean;
+  keep?: number;
+}
+
 /** A link's options besides its latency. */
 export interface LinkOptions {
   mtu?: number;
@@ -331,8 +343,8 @@ export interface LinkOptions {
   impair?: Impairments;
   impairAb?: Impairments;
   impairBa?: Impairments;
-  /** What the link records. */
-  capture?: { record?: boolean; snapLen?: number; nameEnds?: boolean };
+  /** What the link records, and the notes its capture carries. */
+  capture?: CaptureOptions & { notes?: string[] };
 }
 
 /**

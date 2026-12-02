@@ -250,9 +250,32 @@ fn impairments(what: &str, v: &Value) -> Result<Impairments, String> {
     Ok(i)
 }
 
+/// Capture options from a value: `{ record, snap-len, name-ends, keep }`, each optional (the
+/// default's when absent), and, with `notes` among `allowed`, `notes` (a list of strings).
+fn capture(v: &Value, allowed: &[&str]) -> Result<(CaptureOptions, Vec<String>), String> {
+    let c = Fields::new("capture", v, allowed)?;
+    let mut o = CaptureOptions::default();
+    if c.get("record").is_some() {
+        o.record = c.bool("record")?;
+    }
+    o.snap_len = c.opt_u32("snap-len")?.unwrap_or(o.snap_len);
+    o.name_ends = c.bool("name-ends")?;
+    o.keep = c.opt_u32("keep")?;
+    let notes = c.strs("notes")?;
+    wasmnet_core::pcap::check_notes(&notes)?;
+    Ok((o, notes))
+}
+
+/// What the captures of links created from now on keep (`Network::set_capture_defaults` in the
+/// core), from a value: `{ record, snap-len, name-ends, keep }`.
+pub fn capture_defaults(v: &Value) -> Result<CaptureOptions, String> {
+    capture(v, &["record", "snap-len", "name-ends", "keep"]).map(|(o, _)| o)
+}
+
 /// A link's setup from a value: `latency` (ns), `mtu`, `impair` (both directions) or
 /// `impair-ab` and `impair-ba` (each `{ rate, queue, loss-ppm, jitter }`), `capture`
-/// (`{ record, snap-len, name-ends, notes }`, `notes` a list of strings: the capture's notes).
+/// (`{ record, snap-len, name-ends, keep, notes }`, `notes` a list of strings: the capture's
+/// notes).
 pub fn link(v: &Value) -> Result<LinkSetup, String> {
     let f = Fields::new(
         "link options",
@@ -281,16 +304,9 @@ pub fn link(v: &Value) -> Result<LinkSetup, String> {
         }
     }
     if let Some(c) = f.get("capture") {
-        let c = Fields::new("capture", c, &["record", "snap-len", "name-ends", "notes"])?;
-        let mut o = CaptureOptions::default();
-        if c.get("record").is_some() {
-            o.record = c.bool("record")?;
-        }
-        o.snap_len = c.opt_u32("snap-len")?.unwrap_or(o.snap_len);
-        o.name_ends = c.bool("name-ends")?;
-        s.capture_notes = c.strs("notes")?;
-        wasmnet_core::pcap::check_notes(&s.capture_notes)?;
+        let (o, notes) = capture(c, &["record", "snap-len", "name-ends", "keep", "notes"])?;
         s.capture = Some(o);
+        s.capture_notes = notes;
     }
     Ok(s)
 }
@@ -585,6 +601,28 @@ mod tests {
             .unwrap_err()
             .contains("`device` is required")
         );
+    }
+
+    #[test]
+    fn capture_defaults_take_a_keep_and_no_notes() {
+        let c = capture_defaults(&rec(vec![
+            ("snap-len", Value::U32(160)),
+            ("keep", Value::U32(4096)),
+        ]))
+        .expect("defaults");
+        assert_eq!(c, CaptureOptions::default().snap_len(160).keep(4096));
+        assert_eq!(
+            capture_defaults(&rec(vec![])),
+            Ok(CaptureOptions::default())
+        );
+        let notes = rec(vec![("notes", Value::List(vec![Value::str("x")]))]);
+        assert!(
+            capture_defaults(&notes)
+                .unwrap_err()
+                .contains("unknown field `notes`")
+        );
+        let s = link(&rec(vec![("capture", rec(vec![("keep", Value::U32(8))]))])).expect("link");
+        assert_eq!(s.capture.expect("capture").keep, Some(8));
     }
 
     #[test]

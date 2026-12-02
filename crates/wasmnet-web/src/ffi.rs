@@ -751,6 +751,37 @@ pub extern "C" fn wn_stdout(dev: u32, stderr: u32) -> i32 {
     }
 }
 
+/// What the captures of links created from now on keep, those a device makes through
+/// `wasmnet:infra` included: a `value` (`crate::ops::capture_defaults`: `record`, `snap-len`,
+/// `name-ends`, `keep`). Answers 0, or -1 with the message in the result. Never calls
+/// JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_capture_defaults(options: *const u8, len: usize) -> i32 {
+    let capture = match codec::decode_value(bytes(options, len))
+        .map_err(|e| e.to_string())
+        .and_then(|v| ops::capture_defaults(&v))
+    {
+        Ok(c) => c,
+        Err(e) => return fail(format!("capture defaults: {e}")),
+    };
+    match with_network(|n| n.set_capture_defaults(capture)) {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+/// Bounds the frame log to its newest `keep` records; a negative `keep` keeps every record (the
+/// default). Answers 0, or -1 with the message in the result. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_frame_log_keep(keep: i64) -> i32 {
+    let keep = (keep >= 0).then(|| usize::try_from(keep).unwrap_or(usize::MAX));
+    match with_network(|n| n.set_frame_log_keep(keep)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => fail(e),
+        Err(e) => fail(e),
+    }
+}
+
 /// The components in-world controllers may create devices from (`devices.apply`), by the keys
 /// JavaScript instantiates them by: a `list<str>` message. Answers 0, or -1 with the message
 /// in the result. Never calls JavaScript.

@@ -8,8 +8,8 @@
 //! [`Network::finish`] reads the outcome at the end.
 
 use wasmnet_core::{
-    DeviceCommand, DeviceConfig, DeviceId, DeviceOptions, FrameRecord, Guard, Impairments,
-    JournalEntry, LinkId, Nanos, Op, Outcome, Placement, PortRef, SimConfig, Stats,
+    CaptureOptions, DeviceCommand, DeviceConfig, DeviceId, DeviceOptions, FrameRecord, Guard,
+    Impairments, JournalEntry, LinkId, Nanos, Op, Outcome, Placement, PortRef, SimConfig, Stats,
 };
 
 use crate::host::JsHost;
@@ -285,9 +285,24 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
         self.sim_ref().pcap(link)
     }
 
-    /// Every transmission on a wired port so far, in transmit order, with its fate.
+    /// Every transmission on a wired port so far, in transmit order, with its fate (the newest
+    /// that the frame log keeps, with a bound: [`set_frame_log_keep`](Self::set_frame_log_keep)).
     pub fn frames(&self) -> Vec<FrameRecord> {
         self.sim_ref().frames()
+    }
+
+    /// What the captures of links created from now on keep, those a device makes through
+    /// `wasmnet:infra` included ([`wasmnet_core::Network::set_capture_defaults`]).
+    pub fn set_capture_defaults(&mut self, capture: CaptureOptions) {
+        self.sim_mut().set_capture_defaults(capture);
+    }
+
+    /// Bounds the frame log to its newest `keep` records (every record with `None`, the
+    /// default): [`wasmnet_core::Network::set_frame_log_keep`].
+    pub fn set_frame_log_keep(&mut self, keep: Option<usize>) -> Result<(), String> {
+        self.sim_mut()
+            .set_frame_log_keep(keep)
+            .map_err(|e| e.to_string())
     }
 
     /// Every journal record so far.

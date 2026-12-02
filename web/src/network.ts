@@ -28,9 +28,9 @@ import { settle, touch, until } from './codelib-web/dist/loop.js';
 import { wasiImports } from './codelib-web/dist/wasi/index.js';
 import type { RandomStream, World } from './codelib-web/dist/worlds.js';
 import * as codec from './codec.js';
-import type { CommandAnswer, DeviceCost, DeviceOptions, JournalEntry, LinkOptions, Op, OpState, Outcome, PortInfo } from './codec.js';
+import type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, JournalEntry, LinkOptions, Op, OpState, Outcome, PortInfo } from './codec.js';
 
-export type { CommandAnswer, DeviceCost, DeviceOptions, Impairments, JournalEntry, LinkOptions, Op, OpState, Outcome } from './codec.js';
+export type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, Impairments, JournalEntry, LinkOptions, Op, OpState, Outcome } from './codec.js';
 
 /** A portable export's answer (`Network.invoke`): its value, a `result`'s error, or why it was refused. */
 export type InvokeAnswer = { value: unknown } | { error: unknown } | { refused: string };
@@ -174,6 +174,8 @@ interface Exports {
   wn_command(dev: number, command: number, commandLen: number, argument: number, argumentLen: number): Promise<number>;
   wn_set_catalog(names: number, len: number): number;
   wn_set_supply_admission(patterns: number, len: number): number;
+  wn_set_capture_defaults(options: number, len: number): number;
+  wn_set_frame_log_keep(keep: bigint): number;
   wn_schedule_command(dev: number, at: bigint, command: number, commandLen: number, argument: number, argumentLen: number): number;
   wn_invoke(dev: number, call: number, len: number): Promise<number>;
   wn_schedule_invoke(dev: number, at: bigint, call: number, len: number): number;
@@ -379,7 +381,8 @@ export class Network {
    * Replaces this module instance's network with an empty one with `seed`, as a fresh page would
    * have it: the installer runs again, devices are numbered from 0 and the journal starts empty.
    * Everything of the old network goes (its devices, links, journal, captures, operator events,
-   * catalog and supply admission, and the components its controllers supplied); its guests'
+   * catalog and supply admission, capture defaults and frame-log bound, and the components its
+   * controllers supplied); its guests'
    * pending work never reaches the new one (their timers and waits are dropped, a stdin read ends,
    * a call of theirs is refused). What belongs to the module instance stays: the simulator, the
    * installer and the embedder's own state in it, `NetworkOptions` and the components' compiled
@@ -1164,6 +1167,28 @@ export class Network {
   setCatalog(components: readonly string[]): void {
     const got = this.withBytes(new codec.Writer().strs(components).finish(), (p, l) => this.x.wn_set_catalog(p, l));
     if (got < 0) throw new Error(this.resultText());
+  }
+
+  /**
+   * What the captures of links created from now on keep: the links this page wires without
+   * their own `capture` option, and those its devices make through `wasmnet:infra` (a router's
+   * uplink, a replica's cable), which only this reaches. With `keep`, a capture holds its newest
+   * `keep` packets and says how many each interface dropped (docs/design/links.md, "What a link
+   * records").
+   */
+  setCaptureDefaults(capture: CaptureOptions): void {
+    const got = this.withBytes(codec.encodeValue(capture), (p, l) => this.x.wn_set_capture_defaults(p, l));
+    if (got < 0) throw new Error(this.resultText());
+  }
+
+  /**
+   * Keeps the frame log's newest `records` (every record with null, the default), so that its
+   * memory stays bounded however long the run. Every link's transmissions add to the frame log,
+   * whatever its capture keeps.
+   */
+  setFrameLogKeep(records: number | null): void {
+    if (records !== null && (!Number.isInteger(records) || records < 0)) throw new Error(`a frame-log bound is a whole number: ${records}`);
+    if (this.x.wn_set_frame_log_keep(records === null ? -1n : BigInt(records)) < 0) throw new Error(this.resultText());
   }
 
   /**
