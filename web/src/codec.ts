@@ -309,6 +309,8 @@ export interface DeviceOptions {
   fuelPerInstant?: number | bigint;
   /** A fault of this device crashes it alone, not the network. */
   crashAlone?: boolean;
+  /** What its stdout and stderr keep, in bytes (absent: the network's `setOutputDefaults`). */
+  output?: Keep;
   /**
    * The options of the simulator's extensions, by the key each declares (`pad.fault-at`): the
    * extension parses the value (`NetworkExtension::options`).
@@ -325,15 +327,22 @@ export interface Impairments {
 }
 
 /**
+ * How much of a kind of record is kept (the core's `Keep`, docs/design/links.md, "What a
+ * network records"): every one, none, or the newest that many (a ring).
+ */
+export type Keep = 'all' | 'nothing' | number;
+
+/**
  * What a link's capture keeps (the core's `CaptureOptions`): frame bytes or none, the first
- * `snapLen` bytes of each frame, the ends named in its header, and with `keep` only its newest
- * `keep` packets (absent: every packet).
+ * `snapLen` bytes of each frame, the ends named in its header, how many packets (`keep`;
+ * absent: every packet) and whether its transmissions go to the frame log (`log`; absent: yes).
  */
 export interface CaptureOptions {
   record?: boolean;
   snapLen?: number;
   nameEnds?: boolean;
-  keep?: number;
+  keep?: Keep;
+  log?: boolean;
 }
 
 /** A link's options besides its latency. */

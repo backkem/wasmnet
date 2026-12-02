@@ -28,9 +28,9 @@ import { settle, touch, until } from './codelib-web/dist/loop.js';
 import { wasiImports } from './codelib-web/dist/wasi/index.js';
 import type { RandomStream, World } from './codelib-web/dist/worlds.js';
 import * as codec from './codec.js';
-import type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, JournalEntry, LinkOptions, Op, OpState, Outcome, PortInfo } from './codec.js';
+import type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, JournalEntry, Keep, LinkOptions, Op, OpState, Outcome, PortInfo } from './codec.js';
 
-export type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, Impairments, JournalEntry, LinkOptions, Op, OpState, Outcome } from './codec.js';
+export type { CaptureOptions, CommandAnswer, DeviceCost, DeviceOptions, Impairments, JournalEntry, Keep, LinkOptions, Op, OpState, Outcome } from './codec.js';
 
 /** A portable export's answer (`Network.invoke`): its value, a `result`'s error, or why it was refused. */
 export type InvokeAnswer = { value: unknown } | { error: unknown } | { refused: string };
@@ -175,7 +175,11 @@ interface Exports {
   wn_set_catalog(names: number, len: number): number;
   wn_set_supply_admission(patterns: number, len: number): number;
   wn_set_capture_defaults(options: number, len: number): number;
-  wn_set_frame_log_keep(keep: bigint): number;
+  wn_set_capture(link: number, options: number, len: number): number;
+  wn_set_frame_log(keep: number, len: number): number;
+  wn_set_journal(keep: number, len: number): number;
+  wn_set_output_defaults(keep: number, len: number): number;
+  wn_set_output(dev: number, keep: number, len: number): number;
   wn_schedule_command(dev: number, at: bigint, command: number, commandLen: number, argument: number, argumentLen: number): number;
   wn_invoke(dev: number, call: number, len: number): Promise<number>;
   wn_schedule_invoke(dev: number, at: bigint, call: number, len: number): number;
@@ -196,11 +200,13 @@ interface Exports {
   wn_now(): bigint;
   wn_finish(deadline: bigint): Promise<number>;
   wn_journal(from: number): number;
+  wn_journal_first(): number;
   wn_link_count(): number;
   wn_link_name(link: number): number;
   wn_pcap(link: number): number;
   wn_counters(dev: number): Promise<number>;
   wn_stdout(dev: number, stderr: number): number;
+  wn_output_from(dev: number, stderr: number, from: bigint): number;
   wn_wall_now(): bigint;
   wn_transmit(dev: number, port: number, frame: number, len: number): void;
   wn_log(dev: number, level: number, msg: number, len: number): void;
@@ -381,7 +387,7 @@ export class Network {
    * Replaces this module instance's network with an empty one with `seed`, as a fresh page would
    * have it: the installer runs again, devices are numbered from 0 and the journal starts empty.
    * Everything of the old network goes (its devices, links, journal, captures, operator events,
-   * catalog and supply admission, capture defaults and frame-log bound, and the components its
+   * catalog and supply admission, what it records (captures, frame log, journal, output), and the components its
    * controllers supplied); its guests'
    * pending work never reaches the new one (their timers and waits are dropped, a stdin read ends,
    * a call of theirs is refused). What belongs to the module instance stays: the simulator, the
@@ -1172,9 +1178,9 @@ export class Network {
   /**
    * What the captures of links created from now on keep: the links this page wires without
    * their own `capture` option, and those its devices make through `wasmnet:infra` (a router's
-   * uplink, a replica's cable), which only this reaches. With `keep`, a capture holds its newest
-   * `keep` packets and says how many each interface dropped (docs/design/links.md, "What a link
-   * records").
+   * uplink, a replica's cable), which only this reaches. `keep`: every packet, the newest that
+   * many, or none; a capture that misses any packet ends with statistics blocks that count them
+   * (docs/design/links.md, "What a network records").
    */
   setCaptureDefaults(capture: CaptureOptions): void {
     const got = this.withBytes(codec.encodeValue(capture), (p, l) => this.x.wn_set_capture_defaults(p, l));
@@ -1182,13 +1188,58 @@ export class Network {
   }
 
   /**
-   * Keeps the frame log's newest `records` (every record with null, the default), so that its
-   * memory stays bounded however long the run. Every link's transmissions add to the frame log,
-   * whatever its capture keeps.
+   * What one link's capture keeps from its next frame, also while the network runs (between
+   * runs): recording switched off (`keep: 'nothing'`) and on again leaves a gap its statistics
+   * blocks count. Not journalled: the run is the same whatever it records.
    */
-  setFrameLogKeep(records: number | null): void {
-    if (records !== null && (!Number.isInteger(records) || records < 0)) throw new Error(`a frame-log bound is a whole number: ${records}`);
-    if (this.x.wn_set_frame_log_keep(records === null ? -1n : BigInt(records)) < 0) throw new Error(this.resultText());
+  setCapture(link: Link | number, capture: CaptureOptions): void {
+    const index = typeof link === 'number' ? link : link.index;
+    const got = this.withBytes(codec.encodeValue(capture), (p, l) => this.x.wn_set_capture(index, p, l));
+    if (got < 0) throw new Error(this.resultText());
+  }
+
+  /** Sends one `Keep` to the export `set` (a `value`), throwing what the simulator refuses. */
+  private keep(keep: Keep, set: (p: number, l: number) => number): void {
+    if (typeof keep === 'number' && (!Number.isInteger(keep) || keep < 0)) throw new Error(`keep: a whole number, 'all' or 'nothing', not ${keep}`);
+    if (this.withBytes(codec.encodeValue(keep), set) < 0) throw new Error(this.resultText());
+  }
+
+  /**
+   * What the frame log keeps: every record ('all', the default), the newest that many, or none.
+   * Every link's transmissions add to it, whatever its capture keeps, unless the link's
+   * `capture.log` is false.
+   */
+  setFrameLog(keep: Keep): void {
+    this.keep(keep, (p, l) => this.x.wn_set_frame_log(p, l));
+  }
+
+  /**
+   * What the journal keeps: every entry ('all', the default, up to 2^20), the newest that many
+   * (a ring), or none. Each entry keeps its index, and `run`'s `onJournal` takes them as they
+   * come, so a reader of `onJournal` sees every one whatever is kept; `journalFirst()` says how
+   * many the journal dropped from its head.
+   */
+  setJournal(keep: Keep): void {
+    this.keep(keep, (p, l) => this.x.wn_set_journal(p, l));
+  }
+
+  /** What the output of devices created from now on keeps, in bytes, unless their options say. */
+  setOutputDefaults(keep: Keep): void {
+    this.keep(keep, (p, l) => this.x.wn_set_output_defaults(p, l));
+  }
+
+  /**
+   * What one device's stdout and stderr keep from now on, in bytes. Keeping fewer than all, no
+   * write is refused and every line is journalled (with `journalStdio`).
+   */
+  setOutput(device: Device | number, keep: Keep): void {
+    const dev = typeof device === 'number' ? device : device.index;
+    this.keep(keep, (p, l) => this.x.wn_set_output(dev, p, l));
+  }
+
+  /** The index of the oldest journal entry kept: how many the journal dropped from its head. */
+  journalFirst(): number {
+    return this.x.wn_journal_first();
   }
 
   /**
@@ -1397,11 +1448,26 @@ export class Network {
     return codec.decodeValue(this.result(len)) as DeviceCost[];
   }
 
-  /** Everything the device wrote to stdout (or stderr) so far. */
+  /** What the device wrote to stdout (or stderr) so far: every byte, or those its output keeps. */
   output(device: Device | number, stream: 'stdout' | 'stderr' = 'stdout'): Uint8Array {
     const dev = typeof device === 'number' ? device : device.index;
     const len = this.x.wn_stdout(dev, stream === 'stderr' ? 1 : 0);
     if (len < 0) throw new Error(this.resultText());
     return this.result(len);
+  }
+
+  /**
+   * The device's stdout (or stderr) from byte offset `from` on: `from` and the bytes, or, if the
+   * output dropped `from`, the offset of the oldest byte kept and the bytes from there (those
+   * between were missed). A reader that follows a device's raw output (a terminal's screen)
+   * asks from `from + bytes.length` next; each call copies only what is new.
+   */
+  outputFrom(device: Device | number, from: bigint, stream: 'stdout' | 'stderr' = 'stdout'): { from: bigint; bytes: Uint8Array } {
+    const dev = typeof device === 'number' ? device : device.index;
+    const len = this.x.wn_output_from(dev, stream === 'stderr' ? 1 : 0, U64(from));
+    if (len < 0) throw new Error(this.resultText());
+    const all = this.result(len);
+    const start = new DataView(all.buffer, all.byteOffset, 8).getBigUint64(0, true);
+    return { from: start, bytes: all.subarray(8) };
   }
 }

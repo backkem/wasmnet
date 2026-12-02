@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use wasmnet_core::{
-    CaptureOptions, Cascade, DeviceCommand, DeviceCost, DeviceId, DeviceOptions, Impairments,
+    CaptureOptions, Cascade, DeviceCommand, DeviceCost, DeviceId, DeviceOptions, Impairments, Keep,
     Nanos, Op, OpState, Placement, SupplyLimits,
 };
 
@@ -102,6 +102,19 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| format!("{}: `{k}` is required", self.what))
     }
 
+    /// A [`Keep`]: `"all"`, `"nothing"`, or a whole number for the newest that many.
+    fn opt_keep(&self, k: &str) -> Result<Option<Keep>, String> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(v) => keep(v).map(Some).ok_or_else(|| {
+                self.wrong(
+                    k,
+                    "\"all\", \"nothing\" or a whole number (the newest that many)",
+                )
+            }),
+        }
+    }
+
     fn strs(&self, k: &str) -> Result<Vec<String>, String> {
         match self.get(k) {
             None => Ok(Vec::new()),
@@ -144,6 +157,17 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// A [`Keep`] from a value: `"all"`, `"nothing"`, or a whole number for the newest that many.
+pub fn keep(v: &Value) -> Option<Keep> {
+    match v {
+        Value::Str(s) if s == "all" => Some(Keep::All),
+        Value::Str(s) if s == "nothing" => Some(Keep::Nothing),
+        Value::U32(n) => Some(Keep::Newest(u64::from(*n))),
+        Value::U64(n) => Some(Keep::Newest(*n)),
+        _ => None,
+    }
+}
+
 // ---- device options ------------------------------------------------------------------------
 
 const OPTIONS: &[&str] = &[
@@ -158,6 +182,7 @@ const OPTIONS: &[&str] = &[
     "crash-alone",
     "args",
     "env",
+    "output",
 ];
 
 /// A device's options (`DeviceOptions`) from a value: the fields of `OPTIONS`, every one
@@ -216,6 +241,7 @@ pub fn options_with(
     o.crash_alone = f.bool("crash-alone")?;
     o.args = f.strs("args")?;
     o.env = f.pairs("env")?;
+    o.output = f.opt_keep("output")?;
     for k in ext_keys {
         if let Some(value) = f.get(k) {
             o.ext.set_value(parse(k, value)?);
@@ -250,7 +276,7 @@ fn impairments(what: &str, v: &Value) -> Result<Impairments, String> {
     Ok(i)
 }
 
-/// Capture options from a value: `{ record, snap-len, name-ends, keep }`, each optional (the
+/// Capture options from a value: `{ record, snap-len, name-ends, keep, log }`, each optional (the
 /// default's when absent), and, with `notes` among `allowed`, `notes` (a list of strings).
 fn capture(v: &Value, allowed: &[&str]) -> Result<(CaptureOptions, Vec<String>), String> {
     let c = Fields::new("capture", v, allowed)?;
@@ -260,21 +286,26 @@ fn capture(v: &Value, allowed: &[&str]) -> Result<(CaptureOptions, Vec<String>),
     }
     o.snap_len = c.opt_u32("snap-len")?.unwrap_or(o.snap_len);
     o.name_ends = c.bool("name-ends")?;
-    o.keep = c.opt_u32("keep")?;
+    o.keep = c.opt_keep("keep")?.unwrap_or(o.keep);
+    if c.get("log").is_some() {
+        o.log = c.bool("log")?;
+    }
     let notes = c.strs("notes")?;
     wasmnet_core::pcap::check_notes(&notes)?;
     Ok((o, notes))
 }
 
-/// What the captures of links created from now on keep (`Network::set_capture_defaults` in the
-/// core), from a value: `{ record, snap-len, name-ends, keep }`.
-pub fn capture_defaults(v: &Value) -> Result<CaptureOptions, String> {
-    capture(v, &["record", "snap-len", "name-ends", "keep"]).map(|(o, _)| o)
+/// What a link's capture keeps, or those of links created from now on (`Network::set_capture`
+/// and `Network::set_capture_defaults` in the core), from a value: `{ record, snap-len,
+/// name-ends, keep, log }` (`keep`: `"all"`, `"nothing"` or a number, the newest that many
+/// packets).
+pub fn capture_options(v: &Value) -> Result<CaptureOptions, String> {
+    capture(v, &["record", "snap-len", "name-ends", "keep", "log"]).map(|(o, _)| o)
 }
 
 /// A link's setup from a value: `latency` (ns), `mtu`, `impair` (both directions) or
 /// `impair-ab` and `impair-ba` (each `{ rate, queue, loss-ppm, jitter }`), `capture`
-/// (`{ record, snap-len, name-ends, keep, notes }`, `notes` a list of strings: the capture's
+/// (`{ record, snap-len, name-ends, keep, log, notes }`, `notes` a list of strings: the capture's
 /// notes).
 pub fn link(v: &Value) -> Result<LinkSetup, String> {
     let f = Fields::new(
@@ -304,7 +335,10 @@ pub fn link(v: &Value) -> Result<LinkSetup, String> {
         }
     }
     if let Some(c) = f.get("capture") {
-        let (o, notes) = capture(c, &["record", "snap-len", "name-ends", "keep", "notes"])?;
+        let (o, notes) = capture(
+            c,
+            &["record", "snap-len", "name-ends", "keep", "log", "notes"],
+        )?;
         s.capture = Some(o);
         s.capture_notes = notes;
     }
@@ -604,25 +638,43 @@ mod tests {
     }
 
     #[test]
-    fn capture_defaults_take_a_keep_and_no_notes() {
-        let c = capture_defaults(&rec(vec![
+    fn capture_options_take_a_keep_and_a_log_and_no_notes() {
+        let c = capture_options(&rec(vec![
             ("snap-len", Value::U32(160)),
             ("keep", Value::U32(4096)),
+            ("log", Value::Bool(false)),
         ]))
         .expect("defaults");
-        assert_eq!(c, CaptureOptions::default().snap_len(160).keep(4096));
         assert_eq!(
-            capture_defaults(&rec(vec![])),
-            Ok(CaptureOptions::default())
+            c,
+            CaptureOptions::default()
+                .snap_len(160)
+                .keep(4096)
+                .log(false)
         );
+        assert_eq!(capture_options(&rec(vec![])), Ok(CaptureOptions::default()));
+        for (v, want) in [
+            (Value::str("all"), Some(Keep::All)),
+            (Value::str("nothing"), Some(Keep::Nothing)),
+            (Value::U64(1 << 40), Some(Keep::Newest(1 << 40))),
+            (Value::str("some"), None),
+            (Value::Bool(true), None),
+        ] {
+            assert_eq!(keep(&v), want);
+            let c = capture_options(&rec(vec![("keep", v)]));
+            assert_eq!(c.ok().map(|c| c.keep), want);
+        }
         let notes = rec(vec![("notes", Value::List(vec![Value::str("x")]))]);
         assert!(
-            capture_defaults(&notes)
+            capture_options(&notes)
                 .unwrap_err()
                 .contains("unknown field `notes`")
         );
         let s = link(&rec(vec![("capture", rec(vec![("keep", Value::U32(8))]))])).expect("link");
-        assert_eq!(s.capture.expect("capture").keep, Some(8));
+        assert_eq!(s.capture.expect("capture").keep, Keep::Newest(8));
+        let o = options(&rec(vec![("output", Value::str("nothing"))])).expect("options");
+        assert_eq!(o.output, Some(Keep::Nothing));
+        assert!(options(&rec(vec![("output", Value::str("half"))])).is_err());
     }
 
     #[test]

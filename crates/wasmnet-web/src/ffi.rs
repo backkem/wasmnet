@@ -24,11 +24,12 @@
 //! # Re-entrancy
 //!
 //! The network exports (`wn_network_new`, `wn_add_device`, `wn_link`, `wn_step`, `wn_finish`,
-//! `wn_journal`, `wn_link_*`, `wn_add_op`, `wn_op_states`, `wn_costs`, `wn_pcap`, `wn_counters`,
-//! `wn_command`, `wn_schedule_command`, `wn_invoke`, `wn_schedule_invoke`, `wn_stdout`) hold the
-//! network for their whole call, and several call into JavaScript while they do (`wn_add_device`
-//! instantiates, `wn_step`, `wn_finish`, `wn_counters`, `wn_command` and `wn_invoke` run
-//! devices). JavaScript must not call a network export from inside one of those imports, also
+//! `wn_journal*`, `wn_link_*`, `wn_add_op`, `wn_op_states`, `wn_costs`, `wn_pcap`, `wn_counters`,
+//! `wn_command`, `wn_schedule_command`, `wn_invoke`, `wn_schedule_invoke`, `wn_stdout`,
+//! `wn_output_from`, `wn_set_*`) hold the network for their whole call, and several call into
+//! JavaScript while they do (`wn_add_device` instantiates, `wn_step`, `wn_finish`, `wn_counters`,
+//! `wn_command` and `wn_invoke` run devices). JavaScript must not call a network export from
+//! inside one of those imports, also
 //! not while a JSPI-suspended import waits: it is refused (an error, never
 //! a corrupted network). The device-side exports (`wn_transmit`, `wn_log`, `wn_event`,
 //! `wn_output`, `wn_now`, `wn_wall_now`, `wn_config_*`, `wn_args`, `wn_env`, `wn_stdin`, `wn_random_*`,
@@ -676,14 +677,24 @@ pub extern "C" fn wn_finish(deadline: i64) -> i32 {
 }
 
 /// The journal from entry `from` on, as a `journal` message in the result; answers the index
-/// where the next increment starts. With no network (or one busy) the message is empty and the
-/// answer is `from`. Never calls JavaScript.
+/// where the next increment starts. The entries start at `from`, or at the oldest kept if the
+/// journal dropped `from` (`wn_journal_first`). With no network (or one busy) the message is
+/// empty and the answer is `from`. Never calls JavaScript.
 #[unsafe(no_mangle)]
 pub extern "C" fn wn_journal(from: u32) -> u32 {
-    let entries = with_network(|n| n.journal_from(from as usize)).unwrap_or_default();
-    let next = from.saturating_add(u32::try_from(entries.len()).unwrap_or(u32::MAX));
+    let (first, entries) = with_network(|n| (n.journal_first(), n.journal_from(from as usize)))
+        .unwrap_or_else(|_| (0, Vec::new()));
+    let start = from.max(u32::try_from(first).unwrap_or(u32::MAX));
+    let next = start.saturating_add(u32::try_from(entries.len()).unwrap_or(u32::MAX));
     set_result(codec::encode_journal(&entries));
     next
+}
+
+/// The index of the oldest journal entry kept: how many it dropped from its head (0 without a
+/// network). Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_journal_first() -> u32 {
+    with_network(|n| u32::try_from(n.journal_first()).unwrap_or(u32::MAX)).unwrap_or(0)
 }
 
 /// How many links the network has (0 without one).
@@ -751,34 +762,122 @@ pub extern "C" fn wn_stdout(dev: u32, stderr: u32) -> i32 {
     }
 }
 
+/// Device `dev`'s stdout (`stderr = 0`) or stderr from byte offset `from` on, in the result:
+/// the offset of its first byte (`from`, or the oldest kept if `from` was dropped) as 8 bytes,
+/// little-endian, then the bytes. Answers the result's length, or -1. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_output_from(dev: u32, stderr: u32, from: u64) -> i32 {
+    match with_network(|n| device(n, dev).map(|id| n.output_from(id, stderr != 0, from))) {
+        Ok(Some((start, out))) => {
+            let mut result = start.to_le_bytes().to_vec();
+            result.extend(out);
+            set_result(result)
+        }
+        Ok(None) => fail(format!("no device {dev}")),
+        Err(e) => fail(e),
+    }
+}
+
+/// A [`Keep`](wasmnet_core::Keep) from a `value` at `(ptr, len)` (`crate::ops::keep`: `"all"`,
+/// `"nothing"` or a number).
+fn keep_value(ptr: *const u8, len: usize) -> Result<wasmnet_core::Keep, String> {
+    let v = codec::decode_value(bytes(ptr, len)).map_err(|e| e.to_string())?;
+    ops::keep(&v).ok_or_else(|| format!("want \"all\", \"nothing\" or a number, got {v:?}"))
+}
+
+/// Answers 0, or -1 with the message of `e` (or of a missing network) in the result.
+fn settled(r: Result<Result<(), String>, &'static str>) -> i32 {
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => fail(e),
+        Err(e) => fail(e),
+    }
+}
+
 /// What the captures of links created from now on keep, those a device makes through
-/// `wasmnet:infra` included: a `value` (`crate::ops::capture_defaults`: `record`, `snap-len`,
-/// `name-ends`, `keep`). Answers 0, or -1 with the message in the result. Never calls
+/// `wasmnet:infra` included: a `value` (`crate::ops::capture_options`: `record`, `snap-len`,
+/// `name-ends`, `keep`, `log`). Answers 0, or -1 with the message in the result. Never calls
 /// JavaScript.
 #[unsafe(no_mangle)]
 pub extern "C" fn wn_set_capture_defaults(options: *const u8, len: usize) -> i32 {
     let capture = match codec::decode_value(bytes(options, len))
         .map_err(|e| e.to_string())
-        .and_then(|v| ops::capture_defaults(&v))
+        .and_then(|v| ops::capture_options(&v))
     {
         Ok(c) => c,
         Err(e) => return fail(format!("capture defaults: {e}")),
     };
-    match with_network(|n| n.set_capture_defaults(capture)) {
-        Ok(()) => 0,
-        Err(e) => fail(e),
+    settled(with_network(|n| {
+        n.set_capture_defaults(capture);
+        Ok(())
+    }))
+}
+
+/// What link `index`'s capture keeps from its next frame, also while the network runs: a
+/// `value` as for `wn_set_capture_defaults`. Answers 0, or -1 with the message in the result.
+/// Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_capture(index: u32, options: *const u8, len: usize) -> i32 {
+    let capture = match codec::decode_value(bytes(options, len))
+        .map_err(|e| e.to_string())
+        .and_then(|v| ops::capture_options(&v))
+    {
+        Ok(c) => c,
+        Err(e) => return fail(format!("capture: {e}")),
+    };
+    settled(with_network(|n| match link(n, index) {
+        Some(l) => n.set_capture(l, capture),
+        None => Err(format!("no link {index}")),
+    }))
+}
+
+/// What the frame log keeps: a [`Keep`](wasmnet_core::Keep) `value`. Answers 0, or -1 with the
+/// message in the result. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_frame_log(keep: *const u8, len: usize) -> i32 {
+    match keep_value(keep, len) {
+        Ok(k) => settled(with_network(|n| n.set_frame_log(k))),
+        Err(e) => fail(format!("frame log: {e}")),
     }
 }
 
-/// Bounds the frame log to its newest `keep` records; a negative `keep` keeps every record (the
-/// default). Answers 0, or -1 with the message in the result. Never calls JavaScript.
+/// What the journal keeps: a [`Keep`](wasmnet_core::Keep) `value`. Answers 0, or -1 with the
+/// message in the result. Never calls JavaScript.
 #[unsafe(no_mangle)]
-pub extern "C" fn wn_set_frame_log_keep(keep: i64) -> i32 {
-    let keep = (keep >= 0).then(|| usize::try_from(keep).unwrap_or(usize::MAX));
-    match with_network(|n| n.set_frame_log_keep(keep)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(e)) => fail(e),
-        Err(e) => fail(e),
+pub extern "C" fn wn_set_journal(keep: *const u8, len: usize) -> i32 {
+    match keep_value(keep, len) {
+        Ok(k) => settled(with_network(|n| n.set_journal(k))),
+        Err(e) => fail(format!("journal: {e}")),
+    }
+}
+
+/// What the output of devices created from now on keeps, in bytes: a
+/// [`Keep`](wasmnet_core::Keep) `value`. Answers 0, or -1 with the message in the result. Never
+/// calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_output_defaults(keep: *const u8, len: usize) -> i32 {
+    match keep_value(keep, len) {
+        Ok(k) => settled(with_network(|n| {
+            n.set_output_defaults(k);
+            Ok(())
+        })),
+        Err(e) => fail(format!("output defaults: {e}")),
+    }
+}
+
+/// What device `dev`'s output keeps from now on, in bytes: a [`Keep`](wasmnet_core::Keep)
+/// `value`. Answers 0, or -1 with the message in the result. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_output(dev: u32, keep: *const u8, len: usize) -> i32 {
+    match keep_value(keep, len) {
+        Ok(k) => settled(with_network(|n| match device(n, dev) {
+            Some(id) => {
+                n.set_output(id, k);
+                Ok(())
+            }
+            None => Err(format!("no device {dev}")),
+        })),
+        Err(e) => fail(format!("output: {e}")),
     }
 }
 

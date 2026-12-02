@@ -9,7 +9,8 @@
 
 use wasmnet_core::{
     CaptureOptions, DeviceCommand, DeviceConfig, DeviceId, DeviceOptions, FrameRecord, Guard,
-    Impairments, JournalEntry, LinkId, Nanos, Op, Outcome, Placement, PortRef, SimConfig, Stats,
+    Impairments, JournalEntry, Keep, LinkId, Nanos, Op, Outcome, Placement, PortRef, SimConfig,
+    Stats,
 };
 
 use crate::host::JsHost;
@@ -285,8 +286,8 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
         self.sim_ref().pcap(link)
     }
 
-    /// Every transmission on a wired port so far, in transmit order, with its fate (the newest
-    /// that the frame log keeps, with a bound: [`set_frame_log_keep`](Self::set_frame_log_keep)).
+    /// Every transmission on a wired port so far, in transmit order, with its fate (those the
+    /// frame log keeps: [`set_frame_log`](Self::set_frame_log)).
     pub fn frames(&self) -> Vec<FrameRecord> {
         self.sim_ref().frames()
     }
@@ -297,33 +298,68 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
         self.sim_mut().set_capture_defaults(capture);
     }
 
-    /// Bounds the frame log to its newest `keep` records (every record with `None`, the
-    /// default): [`wasmnet_core::Network::set_frame_log_keep`].
-    pub fn set_frame_log_keep(&mut self, keep: Option<usize>) -> Result<(), String> {
+    /// What `link`'s capture keeps from its next frame
+    /// ([`wasmnet_core::Network::set_capture`]).
+    pub fn set_capture(&mut self, link: LinkId, capture: CaptureOptions) -> Result<(), String> {
         self.sim_mut()
-            .set_frame_log_keep(keep)
+            .set_capture(link, capture)
             .map_err(|e| e.to_string())
     }
 
-    /// Every journal record so far.
+    /// What the frame log keeps ([`wasmnet_core::Network::set_frame_log`]).
+    pub fn set_frame_log(&mut self, keep: Keep) -> Result<(), String> {
+        self.sim_mut()
+            .set_frame_log(keep)
+            .map_err(|e| e.to_string())
+    }
+
+    /// What the journal keeps ([`wasmnet_core::Network::set_journal`]).
+    pub fn set_journal(&mut self, keep: Keep) -> Result<(), String> {
+        self.sim_mut().set_journal(keep).map_err(|e| e.to_string())
+    }
+
+    /// What the output of devices created from now on keeps
+    /// ([`wasmnet_core::Network::set_output_defaults`]).
+    pub fn set_output_defaults(&mut self, keep: Keep) {
+        self.sim_mut().set_output_defaults(keep);
+    }
+
+    /// What `device`'s output keeps from now on ([`wasmnet_core::Network::set_output`]).
+    pub fn set_output(&mut self, device: DeviceId, keep: Keep) {
+        self.sim_mut().set_output(device, keep);
+    }
+
+    /// Every journal record kept.
     pub fn journal(&self) -> Vec<JournalEntry> {
         self.sim_ref().journal()
     }
 
-    /// The journal from entry `from` on: what a live view has not taken yet. The next increment
-    /// starts at `from` plus the number of entries returned.
+    /// The journal from entry `from` on: what a live view has not taken yet. The entries start
+    /// at `from`, or at [`journal_first`](Self::journal_first) if `from` was dropped; the next
+    /// increment starts after them.
     pub fn journal_from(&self, from: usize) -> Vec<JournalEntry> {
         self.sim_ref().journal_from(from)
     }
 
-    /// Everything the device wrote to stdout so far.
+    /// The index of the oldest journal entry kept ([`wasmnet_core::Network::journal_first`]).
+    pub fn journal_first(&self) -> usize {
+        self.sim_ref().journal_first()
+    }
+
+    /// What the device wrote to stdout so far (what its output keeps).
     pub fn stdout(&self, device: DeviceId) -> Vec<u8> {
         self.sim_ref().stdout(device)
     }
 
-    /// Everything the device wrote to stderr so far.
+    /// What the device wrote to stderr so far (what its output keeps).
     pub fn stderr(&self, device: DeviceId) -> Vec<u8> {
         self.sim_ref().stderr(device)
+    }
+
+    /// The device's output from byte offset `from` on, and the offset of its first byte
+    /// ([`wasmnet_core::Network::output_from`]).
+    pub fn output_from(&self, device: DeviceId, stderr: bool, from: u64) -> (u64, Vec<u8>) {
+        self.sim_ref().output_from(device, stderr, from)
     }
 
     /// Reads the device's counters through [`JsHost::counters`] (`None` if it exports none), at
