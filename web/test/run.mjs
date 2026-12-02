@@ -384,12 +384,13 @@ await step("a bounded run's records stay flat: each capture a ring of its newest
     if (l.kept.some((k, e) => k + l.dropped[e] !== whole.kept[e])) throw new Error(`link ${i}: kept ${l.kept} and dropped ${l.dropped}, of ${whole.kept}`);
   }
   // Flat: from a third of the run on, the bounded simulator's memory does not grow (a page of
-  // 64 KiB at most), while the unbounded one's grows by megabytes.
+  // 64 KiB at most), and it ends megabytes below the unbounded one, which grows in large steps
+  // (its records double their buffers) and so need not grow in any one window.
   const grown = (s) => s.at(-1) - s[Math.floor(s.length / 3)];
   const [bs, us] = [JSON.parse(b.samples), JSON.parse(u.samples)];
   const mib = (n) => Math.round((n / 2 ** 20) * 10) / 10;
   if (grown(bs) > 65_536) throw new Error(`the bounded run grew ${grown(bs)} bytes after its first third: ${bs.map(mib).join(', ')} MiB`);
-  if (grown(us) < 8 * 2 ** 20) throw new Error(`the unbounded run grew only ${grown(us)} bytes after its first third`);
+  if (us.at(-1) - bs.at(-1) < 8 * 2 ** 20) throw new Error(`the unbounded run ends at ${mib(us.at(-1))} MiB, the bounded one at ${mib(bs.at(-1))} MiB: ${us.map(mib).join(', ')}`);
   return { samples: bs.length, boundedMiB: [mib(bs[0]), mib(bs.at(-1))], unboundedMiB: [mib(us[0]), mib(us.at(-1))], links: bl.map((l) => `${l.kept.join('+')} kept, ${l.dropped.join('+')} dropped`) };
 });
 
