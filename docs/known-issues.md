@@ -5,14 +5,14 @@ here so that nobody has to find these the hard way. Each entry names where the c
 
 ## The simulator
 
-- **Recording is unbounded by default.** Unless a link's `CaptureOptions` say otherwise, every
-  frame that crosses it is kept whole in the frame log and in its capture
-  (`crates/wasmnet-core/src/link.rs`). A snap length bounds the bytes kept per frame, recording
-  off keeps none, and a capture's `keep` and `Network::set_frame_log_keep` keep only the newest
-  packets and records ([design/links.md](design/links.md#what-a-link-records)); all of them are
-  opt-in, so a long run that sets none grows with its traffic. Captures are only held in memory
-  (nothing streams them out). The journal and captured stdio have caps, past which the journal
-  drops new records and a device's output is refused.
+- **Recording is unbounded by default.** Unless told otherwise, a network keeps every frame
+  whole in the frame log and in its link's capture (`crates/wasmnet-core/src/link.rs`), every
+  journal entry up to `MAX_ENTRIES` and every byte of a device's output up to `CAPTURE_LIMIT`,
+  past which the journal drops new entries and the device's writes are refused. `Keep`
+  bounds each of them, or keeps none
+  ([design/links.md](design/links.md#what-a-network-records)); it is opt-in, so a long run that
+  sets nothing grows with its traffic. Records are only held in memory (nothing streams them
+  out yet; the design for shipping them is in the same section).
 - **A memory limit is opt-in, and checked late in a browser.** `DeviceOptions::memory` (or a
   spec's `memory`) bounds a device's linear memory; a device without one may allocate as much as
   its runtime lets it. Wasmtime refuses the growth that would pass the limit, at the growing
@@ -71,6 +71,23 @@ here so that nobody has to find these the hard way. Each entry names where the c
   `wasmnet:infra` grant only when it knows them (`ComponentSource.imports`; without them, every
   infra call of an ungranted device is `denied` instead). A WASI 0.2 stdin read with nothing
   queued waits in a page, where natively it is the end of the stream.
+- **A page's Worker grows with its devices' stream traffic**, in the host kit's runtime, not in
+  the simulator. jco's async runtime (1.42, as the vendored `codelib-web` 0.1.2 carries it)
+  registers a `ManagedBuffer` in its `BufferManager` for every stream or future read and write a
+  component makes (`createBuffer`) and never removes it: `deleteBuffer` is never called, the
+  creation sites drop the buffer's id, and nothing reads the map (`getBuffer` has no caller).
+  Measured in a page running a busy embedder's world (four nodes at four virtual seconds a wall
+  second): the Worker's JavaScript heap after a forced collection grew about 27 MiB a minute
+  (96, 172, 258 and 338 MiB at 3, 6, 9 and 12 minutes) and the renderer's resident memory from
+  0.49 to 0.77 GB; heap snapshots two and five minutes in showed about 153,000 new
+  `ManagedBuffer`s, each with a `bigint` id, all held by `BufferManager.#buffers`. With the one
+  line `instanceBuffers.set(nextBufID, buffer)` removed from the transpiled components the same
+  run grew about 3.8 MiB a minute (36, 49, 57 and 70 MiB) and the renderer stayed at 0.43 to
+  0.47 GB. The fix belongs in the kit's patches of jco's output (do not register buffers, or
+  keep the id and delete the buffer when its copy completes or its end is dropped), then a new
+  kit in `web/vendor`. What remains, about 4 MiB a minute, looks like stream and future ends
+  that stay reachable (`Waitable`, `StreamReadableEnd`, `InternalFuture` and the
+  `isPeerDroppedFn` closures, about 20,000 of each in three minutes); not traced yet.
 - **Supplied components are kept in memory, and a page cannot transpile them.** A browser page
   runs a supplied component only from a transpile it already has: a `ComponentSource` with that
   digest, or the embedder's `NetworkOptions.supply` hook. The kit's transpiler (`codelib-web/transpile`)

@@ -184,13 +184,23 @@ after every poll of its actor (`MemoryBudget::observe`). What differs from wasmt
 
 The simulator's own memory is the module's one linear memory, which never shrinks. What grows
 in it with virtual time is the records: every link's capture, the frame log (a record per
-transmission, on every Ethernet link, whatever its capture keeps), the journal (bounded at
-`MAX_ENTRIES`) and each device's output (bounded at `CAPTURE_LIMIT`). A page that runs for
-long bounds the first two as a native embedder would: `Network.setCaptureDefaults({ keep })`
-for every link made from then on, the links its devices make through `wasmnet:infra` included,
-and `Network.setFrameLogKeep(n)` ([links.md](links.md#what-a-link-records)). The page test's
-step "a bounded run's records stay flat" runs a busy network with both and checks that the
-module's memory stops growing.
+transmission, on every Ethernet link, whatever its capture keeps), the journal and each
+device's output. A page that runs for long sets what each keeps as a native embedder would
+([links.md](links.md#what-a-network-records)), before it makes the links:
+`Network.setCaptureDefaults({ keep })` for every link made from then on, the links its devices
+make through `wasmnet:infra` included, `Network.setFrameLog(keep)`, `Network.setJournal(keep)`
+and `Network.setOutputDefaults(keep)` (or a device's `output` option), each a `Keep`: `'all'`,
+`'nothing'` or a number for the newest that many; `setCapture(link, options)` and
+`setOutput(device, keep)` change one later. `run`'s `onJournal` reads the journal after every
+step, so it hands over every entry however small the journal's ring; `outputFrom(device, from)`
+follows a device's raw output by offset. The page test's step "a bounded run's records stay
+flat" runs a busy network with every bound and checks that the module's memory stops growing,
+that `onJournal` and `outputFrom` saw everything the unbounded run did, and that the captures
+keep exactly their newest packets.
+
+The page's own Worker has a growth of its own that is not the simulator's: see
+[known-issues.md](../known-issues.md) ("A page's Worker grows with its devices' stream
+traffic").
 
 ## Stdin
 

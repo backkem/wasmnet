@@ -35,10 +35,13 @@ embedder surface with the rest of the `Runtime` contract. `Runtime::Component` m
 `ToOwned`, so a network keeps each device's component to start it again. So is what a run
 reports for measuring it (`crates/wasmnet-host/tests/measure.rs`): `DeviceCost` with its peak
 fuel per instant, `Network::link_stats` read between runs with `LinkStats::since` and `add`, a
-link's series (`SeriesOptions`, `Network::link_series`), and what links record
-(`CaptureOptions` with its `keep`, `Network::set_capture_defaults`, `LinkMut::capture`,
-`FrameRecord::len`, `Network::capture_dropped`, `pcap::Interface::dropped`, and the frame log's
-bound: `Network::set_frame_log_keep`, `frame_log_keep`, `frames_dropped`) with
+link's series (`SeriesOptions`, `Network::link_series`), and what a network records
+(`Keep`; `CaptureOptions` with its `keep` and `log`, `Network::set_capture_defaults`,
+`Network::set_capture`, `LinkMut::capture`, `FrameRecord::len`,
+`Network::capture_statistics`, `pcap::Interface::statistics` and `statistics_at`; the frame
+log's `Network::set_frame_log`, `frame_log`, `frames_dropped`; the journal's
+`Network::set_journal`, `journal_keep`, `journal_first`; a device's output,
+`DeviceOptions::output`, `Network::set_output_defaults`, `set_output`, `output_from`) with
 the `wasmnet-link-end/1` end descriptions (`pcap::LinkEnd`) and the notes a capture carries
 (`LinkMut::capture_notes`, `Network::set_capture_notes`, `LinkInfo::capture_notes`,
 `pcap::Capture::comments`, `pcap::check_notes`) ([design/links.md](design/links.md)). So are
@@ -204,3 +207,20 @@ here.
 
 `Network::check_remote` was crate-private and is public (embedder surface) so that the driver
 can check a peer's frames. The wire format is unchanged at version 3.
+
+## Changed on purpose
+
+What a network records became one policy, `Keep` ([design/links.md](design/links.md#what-a-network-records)),
+a revision after the first bounds were published; their one outside reader was a page that
+set them. These broke once:
+
+| Was | Is |
+|---|---|
+| `CaptureOptions::keep: Option<u32>` | `CaptureOptions::keep: Keep`; `CaptureOptions::keep(4096)` still builds the newest 4096 |
+| `Network::set_frame_log_keep(Option<usize>)`, `frame_log_keep()` | `Network::set_frame_log(Keep)`, `frame_log()` |
+| `Network::capture_dropped(link) -> [u64; 2]` | `Network::capture_statistics(link) -> [pcap::InterfaceStatistics; 2]` |
+| `pcap::Interface::dropped` | `pcap::Interface::statistics` (and `statistics_at`) |
+| `PcapNgEncoder::write_interface_statistics(iface, at, dropped)` | `write_interface_statistics(iface, at, InterfaceStatistics)` |
+| a capture's statistics blocks after its header | at its end, after the packets, where a standard reader looks |
+| a `record: false` capture: its header only | its header and, once its link carried a frame, a statistics block per end counting what it did not take |
+| the page binding's `setFrameLogKeep(n \| null)`, `wn_set_frame_log_keep` | `setFrameLog(keep)`, `wn_set_frame_log` |

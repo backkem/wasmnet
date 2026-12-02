@@ -124,23 +124,69 @@ would have arrived. Every count uses the whole frame, whatever the capture keeps
   bucket was dropped, the buckets add up to `link_stats`. A series reads nothing and draws
   nothing: setting one changes no record.
 
-## What a link records
+## What a network records
 
-Each Ethernet link keeps a capture (one pcap-ng file, two interfaces) and adds a record per
-transmission to the network's frame log. `CaptureOptions` says what they keep, per link
-(`LinkMut::capture`) or for every link created from then on, at build time or while the
-network runs (`Network::set_capture_defaults`). The default keeps everything and names
-nothing, so a network that sets no option records exactly the bytes it always did.
+A network keeps four kinds of record: each Ethernet link's capture (one pcap-ng file, two
+interfaces), the frame log (a record per transmission, with its fate), the journal (every
+`wasmnet:link/log` record and every line a device prints with `journal_stdio`) and each
+device's output (its stdout and stderr bytes). One policy says how much of each is kept in
+memory, `Keep`, with the same three states for every kind, each in its own unit:
+
+| `Keep` | what is kept | a record not kept |
+|---|---|---|
+| `All` (the default) | every record: what a network kept before the policy | (the journal past `MAX_ENTRIES` and a device's output past `CAPTURE_LIMIT` refuse new ones, as they always did) |
+| `Newest(n)` | the newest `n`, a ring: the oldest go as new ones come | counted |
+| `Nothing` | none | counted; nothing of it is built |
+
+| Kind | unit | set by | default for what is made later |
+|---|---|---|---|
+| a capture | packets | `CaptureOptions::keep`, per link (`LinkMut::capture`, `Network::set_capture`) | `Network::set_capture_defaults` |
+| the frame log | records | `Network::set_frame_log`; a link in it or not, `CaptureOptions::log` | the same |
+| the journal | entries | `Network::set_journal` | (one journal) |
+| a device's output | bytes | `DeviceOptions::output`, `Network::set_output` | `Network::set_output_defaults` |
+
+What a network keeps changes nothing a device does. Devices get whole frames, counters count
+whole frames, and the journal (as a reader takes it), the outcome and every device's costs are
+the same under every setting (`crates/wasmnet-host/tests/measure.rs`, and the page test's step
+"a bounded run's records stay flat"); the same seed keeps the same bytes of what is kept. A
+record not kept still takes its tag's number, so every other record's tag is the same too.
+Keeping nothing costs nothing per record but a count: a frame on a link whose capture and the
+frame log keep nothing costs the panel what it costs with no recording at all (the ignored
+measure `link::tests::frame_path_cost`: 192 ns a frame, against 832 ns keeping everything).
+
+Every setting can change at any time, also while the network runs (between runs), and applies
+from the next record. A change of what is recorded is not an operator event and is not
+journalled: a run is the same whatever its recording does. A smaller ring drops its oldest at
+once. Switched to `Nothing`, the frame log, the journal and an output drop what they kept (their
+records keep an index, and what they keep is a run of consecutive ones); a capture keeps the
+packets it took and takes no more until it is set again, so switching it off and on leaves a
+gap, which its statistics count (below).
+
+Which is baked in and which is a hook: the policy and its three states for the four kinds are
+the core's (every embedder needs to bound a long run, and no extension point would do it with
+less code); shipping records elsewhere as they are made is an extension point, not built yet
+("Records shipped elsewhere", below); an exporter, to OpenTelemetry or a file, is a crate of
+its own on that point.
+
+### A link's capture and the frame log
+
+`CaptureOptions` says what a link's capture and its frame-log records keep, per link
+(`LinkMut::capture` when it is built, `Network::set_capture` later) or for every link created
+from then on, those a controller wires through `wasmnet:infra` included
+(`Network::set_capture_defaults`), which the embedder cannot set one by one. The default keeps
+everything and names nothing, so a network that sets no option records exactly the bytes it
+always did.
 
 - **`snap_len`**: at most this many bytes of each frame (0: whole frames). The capture's
   interfaces carry it as their `snaplen`, and each packet keeps its original length (the
   Enhanced Packet Block's original length, which Wireshark shows as "frame length"). The frame
   log keeps the same first bytes in `FrameRecord::bytes`, with the frame's whole length in
   `FrameRecord::len`.
-- **`record = false`**: no frame bytes at all. The capture is its header only (still a valid
-  file), and the frame log keeps each transmission's record (link, ends, time, fate, length)
-  with empty `bytes`. The records themselves remain: a link that records nothing still adds
-  one fixed-size record per transmission.
+- **`record = false`**: no frame bytes anywhere, a shorthand for two things: the capture keeps
+  nothing (`keep` at `Keep::Nothing`: the same bytes, `CaptureOptions::capture_keep`), and the
+  frame log keeps each transmission's record (link, ends, time, fate, length) with empty
+  `bytes`. The records themselves remain; to make none, take the link out of the frame log
+  (`log`) or keep nothing there.
 - **`name_ends`**: the capture header names the link's two ends. Each interface's
   `if_description` is a `pcap::LinkEnd` (`wasmnet_wire::pcap`, the reader beside the encoder,
   re-exported as `wasmnet_core::pcap`), in the format
@@ -149,37 +195,95 @@ nothing, so a network that sets no option records exactly the bytes it always di
   device removed and added again gets new links with new names (`-2`, ...), but their captures
   name the same `device`, so a tool joins them by it and orders them by `created-at`. Off by
   default: it adds options to the header, so turning it on changes the capture's bytes.
-- **`keep`**: the capture keeps only its newest `keep` packets (a frame that arrives is two
-  packets, the sender's outbound one and the receiver's inbound one) and drops the oldest as
-  new ones come, so it stays bounded however long the run: a ring. A capture that dropped
-  packets is still one valid pcap-ng file: its section and interface blocks, then an Interface
-  Statistics Block for each interface that dropped any (`isb_osdrop` the count, the timestamp
-  the newest dropped packet's; Wireshark shows the count as the interface's dropped packets,
-  `pcap::Interface::dropped` reads it), then the packets kept, byte for byte as the whole
-  capture has them. `Network::capture_dropped` gives the counts too. Without drops the bytes
-  are the whole capture's. Default `None`: every packet.
+- **`keep`**: how many packets the capture keeps (a frame that arrives is two packets, the
+  sender's outbound one and the receiver's inbound one): every one, the newest `n` (a ring) or
+  none. Default `Keep::All`.
+- **`log`**: whether the link's transmissions go to the frame log. Off, they make no record and
+  take no index there; the link's capture and counters are its own. Default on.
 
-The frame log has a bound of its own, for the whole network: `Network::set_frame_log_keep`
-keeps its newest records and drops the oldest. A record keeps its index:
-`Records::frames_len` counts every record made, `Network::frames_dropped` is the index of the
-oldest kept, and `Records::frames_from(i)` answers the records kept from index `i` on (from
-the oldest kept, if `i` was dropped). A record dropped while its frame is in flight is not
-brought back; the frame arrives all the same. Default `None`: every record. The two bounds are apart because
-they serve apart: a tool that reads captures needs no frame log, and one that reads the frame
-log no capture. Every transmission on an Ethernet link adds a record, whatever its capture
-keeps, so a long run that reads neither bounds both. `set_capture_defaults` is what reaches
-the links that devices create while the network runs (a controller's cables through
-`wasmnet:infra`), which the embedder cannot set one by one.
+**A capture that misses packets.** A capture that kept fewer packets than its ends saw (a
+ring, or recording off for all or part of the run) is still one valid pcap-ng file: its
+section and interface blocks, the packets it kept, byte for byte as the whole capture has
+them, and at its end, where a standard reader looks for them, one Interface Statistics Block
+per end, at that end's newest packet, with three counts from the start of the capture:
+`isb_ifrecv`, the packets the end saw; `isb_filteraccept`, those the capture took (recording off
+acts as a filter that takes none); `isb_osdrop`, those it took and then dropped from its head.
+Wireshark shows them in the interface's statistics; `pcap::Interface::statistics` reads them,
+and `Network::capture_statistics` gives them without reading the capture. So a ring dropped
+`isb_osdrop` packets before the first one kept, and a capture switched off for a while missed
+`isb_ifrecv - isb_filteraccept`, between packets whose timestamps say when. A capture that kept
+every packet has no statistics block: its bytes are exactly what they were before the policy.
+A link whose capture recorded nothing from the start (`record = false`) is its header and those
+blocks once it carried a frame.
 
-Only the records change: devices get whole frames, counters count whole frames, and the
-journal, the outcome and every device's costs are the same under every option and bound
-(`crates/wasmnet-host/tests/measure.rs`); the same seed keeps the same bytes. Set the options
-before a link's first frame: its header is written again then; once it holds a packet, only
-`record` and `keep` still change (a smaller `keep` drops the oldest packets at once). Cables
-have neither a capture nor a frame log, so the options do not concern them. A split network
-keeps whole records, because site sync merges every site's whole frame log and captures:
-`Network::remote_device` refuses a network with a bound, `set_frame_log_keep` refuses a split
-network, and a capture `keep` set on one panics.
+**The frame log.** `Network::set_frame_log` says how many records it keeps, for the whole
+network. A record keeps its index: `Records::frames_len` counts every record made (on a link
+in the frame log), `Network::frames_dropped` is the index of the oldest kept, and
+`Records::frames_from(i)` answers the records kept from index `i` on (from the oldest kept, if
+`i` was dropped). A record dropped while its frame is in flight is not brought back; the frame
+arrives all the same. The capture and the frame log are bounded apart because they serve
+apart: a tool that reads captures needs no frame log, and one that reads the frame log no
+capture. A link that records no bytes still adds one fixed-size record per transmission, so a
+long run that reads neither bounds both.
+
+Set the options before a link's first frame to change its header (snap length, names): it is
+written again then. Once the capture holds a packet, `record`, `keep` and `log` still change.
+Cables have neither a capture nor a frame log, so the options do not concern them.
+
+### The journal and a device's output
+
+**The journal** keeps, by default, every entry up to `journal::MAX_ENTRIES` (2^20) and then
+counts the ones it drops (`journal_dropped`). With `Network::set_journal(Keep::Newest(n))` it is
+a ring: each entry keeps its index, `Network::journal_first` is the index of the oldest kept,
+and `journal_from(i)` answers the entries kept from `i` on. The journal is the run's evidence,
+so a ring must not weaken what is compared: a reader that takes the entries as they come
+(`Records::journal_from` at each stop of `run_stoppable`, or after every `run_until`, and the
+page binding's `onJournal`, which reads after every step) sees every one whatever the journal
+keeps, and the count or digest it makes over them is the whole journal's; the measure test
+checks it with a ring of 16 entries. A reader that falls behind a ring sees the gap: the entries
+it is answered start past the index it asked for. The network's own controllers see every
+entry, kept or not.
+
+**A device's output** keeps, by default, every byte up to `CAPTURE_LIMIT` (16 MiB a stream),
+after which a write is refused, so a long run used to end with the device no longer heard.
+Keeping the newest `n` bytes or none, no write is refused and every line is journalled (with
+`journal_stdio`), so a device is heard however long the run. A reader that follows a device's
+raw output, such as a terminal's screen whose prompt ends in no newline, reads it by offset:
+`Network::output_from(device, stderr, i)` answers the bytes from offset `i` on and the offset of
+the first of them (`i`, or the oldest kept if `i` was dropped), copying only what is new.
+
+### A split network
+
+A split network keeps whole records, because site sync merges every site's whole frame log,
+journal and captures: `Network::remote_device` refuses a network that keeps less than all of
+them, `set_frame_log`, `set_journal` and `set_capture` refuse a split network, and a capture
+bound set on one at build time panics. A capture's statistics blocks merge: each site counts
+its own end's packets, and the merged capture of a link between two sites carries both counts.
+
+### Records shipped elsewhere: the direction
+
+Keeping is not the only use of a record. A native embedder may want a long run's captures on
+disk as they grow (nothing streams them out today), a page may want them in its own storage,
+and an operator may want them in an observability system (OpenTelemetry). That is an extension
+point, not a feature: the core should hand each record, as it is made, to something outside it,
+and know nothing of where it goes. The design, not built yet:
+
+- a `RecordSink` the embedder registers on a network, called in processing order on the
+  simulation's thread, with the panel and journal unlocked, for: a frame-log record made (its
+  index and record), a fate set (the index and the fate), a capture packet (link, end,
+  timestamp, bytes as the capture keeps them, direction), a journal entry (its index, its tag),
+  output (device, stream, offset, bytes) and a link's carrier change;
+- deterministic like everything else: the same seed calls a sink with the same records in the
+  same order, so a sink that writes a file writes the same bytes;
+- independent of `Keep`: `Keep::Nothing` with a sink is shipping with no memory kept; the
+  built-in stores stay, because they also serve reads (`frames`, `pcap`, `journal`), which a
+  write-only sink does not;
+- an exporter (pcap-ng to a file, OpenTelemetry logs and traces) is then a crate of its own on
+  the public API, and the page binding forwards to a JavaScript sink the same way.
+
+The smallest hook would be the journal's: the core already calls an internal observer with
+every entry (the network's controllers use it); making it public would ship the journal. It is
+not public yet: nothing here needs it, and a sink for every kind is the shape to grow into.
 
 ### Notes in a capture
 

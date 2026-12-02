@@ -106,7 +106,7 @@ Merging the two sites' records by tag (`wasmnet_sites::merge`) gives the single-
 The pcap of a WAN link is rebuilt from both halves: the sender records a frame outbound at
 transmit time, the receiver inbound at arrival time.
 
-What crosses follows each link's capture options ([links.md](links.md#what-a-link-records)),
+What crosses follows each link's capture options ([links.md](links.md#what-a-network-records)),
 which every site sets alike (they are part of building the network): a frame-log record or a
 tap carries the frame's length and only the bytes the link keeps (the first `snap_len`, or
 none with recording off, when a link records nothing it has no taps at all), and the merged

@@ -12,8 +12,9 @@
 //!
 //! Each link has one pcap-ng capture with one interface per end (`<device>:<port>`), so a link's
 //! file shows what each NIC saw and when, with direction flags and virtual-ns timestamps. The
-//! frame log keeps every transmission with its fate, for run records and assertions. Either can
-//! keep only its newest entries instead ([`CaptureOptions::keep`], `Network::set_frame_log_keep`).
+//! frame log keeps every transmission with its fate, for run records and assertions. Either
+//! can keep only its newest entries, or none (`Keep`: [`CaptureOptions::keep`],
+//! `Network::set_frame_log`).
 //!
 //! The only frame parsing here is the L2 header length (for the MTU), which is link-model
 //! behaviour like a PHY's maximum frame size, not networking logic.

@@ -44,8 +44,13 @@ natively. `setCatalog([...])` names the components controllers may create (keys 
 `components`); the page instantiates them when the network asks, also while it runs (JSPI).
 `setSupplyAdmission([...])` admits components controllers supply, which run from a component
 with the same `digest`, or from `NetworkOptions.supply`. A `ComponentSource`'s `imports` let the
-simulator refuse an ungranted `wasmnet:infra` importer before it is instantiated. The binding
-decides nothing itself; what the browser backend does not do yet is in
+simulator refuse an ungranted `wasmnet:infra` importer before it is instantiated. What the
+network keeps of its records is set like natively (`docs/design/links.md`, "What a network
+records"): `setCaptureDefaults({ snapLen, keep, log })` for the links made from then on,
+those its devices wire included, `setCapture(link, options)` for one, `setFrameLog(keep)`,
+`setJournal(keep)`, `setOutputDefaults(keep)` and a device's `output` option, each a `Keep`:
+`'all'`, `'nothing'` or a number for the newest that many; `outputFrom(device, from)` follows a
+device's raw output by offset. The binding decides nothing itself; what the browser backend does not do yet is in
 [docs/known-issues.md](../docs/known-issues.md).
 
 How it works: [docs/design/browser.md](../docs/design/browser.md).
