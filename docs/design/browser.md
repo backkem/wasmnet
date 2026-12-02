@@ -198,9 +198,13 @@ flat" runs a busy network with every bound and checks that the module's memory s
 that `onJournal` and `outputFrom` saw everything the unbounded run did, and that the captures
 keep exactly their newest packets.
 
-The page's own Worker has a growth of its own that is not the simulator's: see
-[known-issues.md](../known-issues.md) ("A page's Worker grows with its devices' stream
-traffic").
+The Worker the devices run in stays flat too from `codelib-web` 0.1.3 on: jco 1.42.0's runtime
+kept every stream, future and copy buffer a component ever used, and the kit's patches now free
+them once both ends are dropped (its `docs/jco-patches.md`, section F). In a busy page (four
+nodes at four virtual seconds a wall second), the Worker's heap after a collection at 3, 6, 9
+and 12 minutes was 104, 188, 266 and 341 MiB with 0.1.2 and 26, 26, 29 and 27 MiB with 0.1.3;
+the renderer's resident memory went from 486 to 759 MB with 0.1.2 and stayed at 407 to 414 MB
+with 0.1.3.
 
 ## Stdin
 
