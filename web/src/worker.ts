@@ -773,16 +773,23 @@ function packetsAndDrops(pcap: Uint8Array): { kept: number[]; dropped: number[] 
 
 /**
  * The `bounded` and `unbounded` scenarios: a long, frame-heavy run (twelve 500 kB fetches
- * through the switch, some 12,000 frames), its memory read every 20 ms of virtual time. Bounded,
- * every link keeps the first 128 bytes of its newest 512 packets and the frame log its newest
- * 1,024 records (`setCaptureDefaults`, `setFrameLogKeep`), set before the links are made: the
- * simulator's memory stops growing once they are full. Reports the memory samples, each link's
- * packets kept and dropped per interface, and a digest of the journal.
+ * through the switch, some 12,000 frames), and a console client typed a request every 50 ms
+ * whose answers it prints, its memory read every 20 ms of virtual time. Bounded, set before the
+ * links are made: every link keeps the first 128 bytes of its newest 512 packets, the frame log
+ * its newest 1,024 records, the journal its newest 64 entries, the console its newest 64 bytes
+ * of output and the other devices none (`setCaptureDefaults`, `setFrameLog`, `setJournal`,
+ * `setOutputDefaults`, the device's `output`): the simulator's memory stops growing once they
+ * are full. The journal is digested as `run`'s `onJournal` hands it over and the console's
+ * output as `outputFrom` follows it, every 20 ms: whatever is kept, both see everything. Reports
+ * the memory samples, each link's packets kept and dropped per interface, the journal's digest
+ * and count, and the console's output as followed and as kept.
  */
 async function bounded(net: Network, bound: boolean): Promise<Record<string, string>> {
   if (bound) {
     net.setCaptureDefaults({ snapLen: 128, keep: 512 });
-    net.setFrameLogKeep(1024);
+    net.setFrameLog(1024);
+    net.setJournal(64);
+    net.setOutputDefaults('nothing');
   }
   const sw = await net.device('sw', 'switch', { ports: '4' });
   const server = await net.device('server', 'node-http-server', { mac: '02:00:00:00:00:01', ipv4: '10.0.0.1/24', 'app.http-server.listen': '0.0.0.0:80' });
@@ -793,23 +800,44 @@ async function bounded(net: Network, bound: boolean): Promise<Record<string, str
     'app.http-get.urls': Array.from({ length: 12 }, () => 'http://web/big?n=500000').join(','),
     'app.http-get.start': '1ms',
   });
+  const term = await net.device(
+    'term',
+    'node-http-get',
+    { mac: '02:00:00:00:00:03', ipv4: '10.0.0.3/24', 'hosts.web': '10.0.0.1', 'app.http-get.console': 'true' },
+    { journalStdio: true, ...(bound ? { output: 64 } : {}) },
+  );
   net.link(server.port(0), sw.port(1), 150_000n);
   net.link(client.port(0), sw.port(2), 100_000n);
+  net.link(term.port(0), sw.port(3), 100_000n);
+  for (let k = 1n; k <= 40n; k++) net.op({ kind: 'stdin', device: 'term', bytes: 'GET http://web/\n', at: k * 50_000_000n });
   const memory = () => (net as unknown as { x: { memory: WebAssembly.Memory } }).x.memory.buffer.byteLength;
   const samples: number[] = [];
+  const entries: string[] = [];
+  const text = (v: unknown) => JSON.stringify(v, (_, x: unknown) => (typeof x === 'bigint' ? x.toString() : x));
+  let followed = '';
+  let next = 0n;
+  const decoder = new TextDecoder();
   for (let at = 20_000_000n; ; at += 20_000_000n) {
-    const outcome = await net.run({ deadline: at });
+    const outcome = await net.run({ deadline: at, onJournal: (fresh) => entries.push(...fresh.map(text)) });
     samples.push(memory());
+    const { from, bytes } = net.outputFrom(term, next);
+    if (from !== next) throw new Error(`the console's output was dropped before it was read: ${next} to ${from}`);
+    followed += decoder.decode(bytes, { stream: true });
+    next = from + BigInt(bytes.length);
     if (outcome.kind !== 'deadline') break;
   }
-  const journal = JSON.stringify(net.journal(), (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
-  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(journal)))].map((b) => b.toString(16).padStart(2, '0')).join('');
-  const done = net.journal().filter((e) => e.record === 'event' && e.kind === 'http-get-done').length;
+  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(entries.join('\n'))))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const done = entries.filter((e) => e.includes('"http-get-done"')).length;
   return {
     samples: JSON.stringify(samples),
     links: JSON.stringify(net.links().map((l) => packetsAndDrops(net.pcap(l)))),
     journal: digest,
+    entries: String(entries.length),
+    kept: String(net.journal().length),
+    journalFirst: String(net.journalFirst()),
     done: String(done),
+    followed,
+    output: decoder.decode(net.output(term)),
   };
 }
 

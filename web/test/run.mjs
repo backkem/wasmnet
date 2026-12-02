@@ -371,16 +371,23 @@ await step('what a frame-heavy run costs in the page: a 2 MB fetch through the s
   return { sync: await measure('frames'), suspending: await measure('frames-suspending') };
 });
 
-await step("a bounded run's records stay flat: each capture a ring of its newest 512 packets, the frame log its newest 1,024 records, and nothing else changes", async () => {
+await step("a bounded run's records stay flat: each capture a ring of its newest 512 packets, the frame log its newest 1,024 records, the journal its newest 64 entries, a console its newest 64 bytes, and nothing else changes", async () => {
   const b = (await page.evaluate(() => window.wasmnetScenario('bounded', '42'))).notes;
   const u = (await page.evaluate(() => window.wasmnetScenario('unbounded', '42'))).notes;
-  if (b.done !== '12' || u.done !== '12') throw new Error(`fetches done: ${b.done} bounded, ${u.done} unbounded`);
-  if (b.journal !== u.journal) throw new Error('the bounds changed the journal');
+  if (Number(b.done) < 12 || b.done !== u.done) throw new Error(`fetches done: ${b.done} bounded, ${u.done} unbounded`);
+  // The journal as `onJournal` handed it over: every entry, in both runs, though the bounded
+  // journal kept only its newest 64.
+  if (b.journal !== u.journal || b.entries !== u.entries) throw new Error(`the bounds changed the journal as read: ${b.entries} entries bounded, ${u.entries} unbounded`);
+  if (Number(b.kept) !== 64 || Number(b.journalFirst) !== Number(b.entries) - 64) throw new Error(`the bounded journal kept ${b.kept} entries from ${b.journalFirst}, of ${b.entries}`);
+  // The console's raw output as `outputFrom` followed it: all of it, though the bounded one kept
+  // only its newest 64 bytes.
+  if (!u.followed.includes('< 200') || b.followed !== u.followed || u.output !== u.followed) throw new Error(`the console's output as followed: ${JSON.stringify(b.followed.slice(0, 80))} bounded, ${JSON.stringify(u.followed.slice(0, 80))} unbounded`);
+  if (b.output.length !== 64 || !u.output.endsWith(b.output)) throw new Error(`the bounded console kept ${JSON.stringify(b.output)}`);
   const [bl, ul] = [JSON.parse(b.links), JSON.parse(u.links)];
   for (const [i, l] of bl.entries()) {
     const whole = ul[i];
     if (whole.dropped.some((d) => d !== 0)) throw new Error(`link ${i}: the unbounded capture dropped ${whole.dropped}`);
-    if (l.kept[0] + l.kept[1] !== 512) throw new Error(`link ${i}: the ring kept ${l.kept} packets`);
+    if (l.kept[0] + l.kept[1] !== Math.min(512, whole.kept[0] + whole.kept[1])) throw new Error(`link ${i}: the ring kept ${l.kept} packets`);
     if (l.kept.some((k, e) => k + l.dropped[e] !== whole.kept[e])) throw new Error(`link ${i}: kept ${l.kept} and dropped ${l.dropped}, of ${whole.kept}`);
   }
   // Flat: from a third of the run on, the bounded simulator's memory does not grow (a page of
