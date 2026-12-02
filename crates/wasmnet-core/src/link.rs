@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use wasmnet_wire::{Direction, EthernetFrame, MacAddr, PcapNgEncoder};
 
 mod capture;
+#[cfg(test)]
+mod retained;
 use capture::LinkCapture;
 
 use crate::Keep;

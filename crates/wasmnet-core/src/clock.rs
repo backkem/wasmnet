@@ -38,6 +38,8 @@
 //! stamped with a [`Tag`] (the processing context and a position in it), so the records of the
 //! parts of a split network merge back into exactly the unsplit order.
 
+#[cfg(test)]
+mod retained;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::future::Future;

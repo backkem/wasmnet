@@ -126,11 +126,12 @@ would have arrived. Every count uses the whole frame, whatever the capture keeps
 
 ## What a network records
 
-A network keeps four kinds of record: each Ethernet link's capture (one pcap-ng file, two
+A network keeps five kinds of record: each Ethernet link's capture (one pcap-ng file, two
 interfaces), the frame log (a record per transmission, with its fate), the journal (every
-`wasmnet:link/log` record and every line a device prints with `journal_stdio`) and each
-device's output (its stdout and stderr bytes). One policy says how much of each is kept in
-memory, `Keep`, with the same three states for every kind, each in its own unit:
+`wasmnet:link/log` record and every line a device prints with `journal_stdio`), each device's
+output (its stdout and stderr bytes) and the history of its operator events (what became of
+each, `Network::op_states`). One policy says how much of each is kept in memory, `Keep`, with
+the same three states for every kind, each in its own unit:
 
 | `Keep` | what is kept | a record not kept |
 |---|---|---|
@@ -144,6 +145,15 @@ memory, `Keep`, with the same three states for every kind, each in its own unit:
 | the frame log | records | `Network::set_frame_log`; a link in it or not, `CaptureOptions::log` | the same |
 | the journal | entries | `Network::set_journal` | (one journal) |
 | a device's output | bytes | `DeviceOptions::output`, `Network::set_output` | `Network::set_output_defaults` |
+| the operator events' history | states, one an op | `Network::set_op_states` | (one history) |
+
+The history is a record like the others: an op keeps its index (the one `add_op` answered) and
+the history keeps the states of a run of consecutive ones, from `op_states_first` on. What it
+bounds is only what is reported: an op not applied yet is held in full until it applies, however
+little the history keeps, and what an applied op did (its bytes, its call, the network change)
+is never kept, under any setting; only its state is. So an embedder that places an op every
+second (a page typing into a console, changing a link) holds the ops still ahead of it and the
+states it chose to keep, not every op of the run.
 
 What a network keeps changes nothing a device does. Devices get whole frames, counters count
 whole frames, and the journal (as a reader takes it), the outcome and every device's costs are
@@ -162,7 +172,7 @@ records keep an index, and what they keep is a run of consecutive ones); a captu
 packets it took and takes no more until it is set again, so switching it off and on leaves a
 gap, which its statistics count (below).
 
-Which is baked in and which is a hook: the policy and its three states for the four kinds are
+Which is baked in and which is a hook: the policy and its three states for the five kinds are
 the core's (every embedder needs to bound a long run, and no extension point would do it with
 less code); shipping records elsewhere as they are made is an extension point, not built yet
 ("Records shipped elsewhere", below); an exporter, to OpenTelemetry or a file, is a crate of
@@ -256,7 +266,8 @@ the first of them (`i`, or the oldest kept if `i` was dropped), copying only wha
 
 A split network keeps whole records, because site sync merges every site's whole frame log,
 journal and captures: `Network::remote_device` refuses a network that keeps less than all of
-them, `set_frame_log`, `set_journal` and `set_capture` refuse a split network, and a capture
+them, `set_frame_log`, `set_journal`, `set_op_states` and `set_capture` refuse a split network
+(its sites also agree on op indices and report every op), and a capture
 bound set on one at build time panics. A capture's statistics blocks merge: each site counts
 its own end's packets, and the merged capture of a link between two sites carries both counts.
 

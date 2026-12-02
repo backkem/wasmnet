@@ -22,6 +22,8 @@
 //!   changes. The `app-exit` events of devices controllers created are folded in from the
 //!   journal as they appear. The view is the same when the network is split over sites.
 
+#[cfg(test)]
+mod retained;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;

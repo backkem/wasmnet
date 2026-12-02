@@ -7,6 +7,8 @@
 //! and returns one actor future that turns [`Command`]s from the device's inbox into export
 //! calls (`docs/design/async-under-virtual-time.md`).
 
+#[cfg(test)]
+mod retained;
 use std::any::{Any, TypeId};
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -582,8 +584,11 @@ pub struct Network<'r, R: Runtime + ?Sized> {
     failed: bool,
     /// The network's extensions, in registration order.
     extensions: Vec<Box<dyn NetworkExtension>>,
-    /// Operator events the network applies itself, by [`CoreOp::Network`] index.
-    network_ops: Vec<Op>,
+    /// Operator events the network applies itself and has not applied yet, by
+    /// [`CoreOp::Network`] index (an applied one goes).
+    network_ops: std::collections::BTreeMap<usize, Op>,
+    /// How many such ops were placed: the next one's index.
+    network_op_count: usize,
     /// Catalog names to components, for devices created by operator events.
     resolver: Option<ComponentResolver<'r, R>>,
     /// How many times each device name has been instantiated (its seeds follow).
@@ -659,7 +664,8 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
             devices: Vec::new(),
             failed: false,
             extensions: Vec::new(),
-            network_ops: Vec::new(),
+            network_ops: std::collections::BTreeMap::new(),
+            network_op_count: 0,
             resolver: None,
             incarnations: std::collections::BTreeMap::new(),
             infra,
@@ -1535,7 +1541,10 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
                 Flow::Done(t) => return Ok(t),
                 Flow::Network { op, network } => {
                     let at = self.clock.now();
-                    let change = self.network_ops[network].clone();
+                    // It applies once: what it does goes now.
+                    let Some(change) = self.network_ops.remove(&network) else {
+                        continue;
+                    };
                     let applied = match change {
                         // A crash may fail the whole network: the one rule decides.
                         Op::CrashDevice { device, message } => {
@@ -3349,11 +3358,13 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
                 {
                     return Err(Error::Refused(format!("no action `{name}` is registered")));
                 }
-                self.network_ops.push(op);
-                CoreOp::Network(self.network_ops.len() - 1)
+                let j = self.network_op_count;
+                self.network_op_count += 1;
+                self.network_ops.insert(j, op);
+                CoreOp::Network(j)
             }
         };
-        let slot = self.exec.op_states().len() as u64;
+        let slot = self.exec.op_count() as u64;
         let (key, anchor) = match placement {
             Placement::Before(anchor) => {
                 let anchor = anchor.anchor();
@@ -3371,10 +3382,11 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
                 self.clock.now()
             )));
         }
-        let idx = self.exec.add_op(core, anchor);
         if elsewhere {
-            return Ok(idx);
+            // Another site applies it: it takes its index here and stays pending.
+            return Ok(self.exec.add_op_elsewhere());
         }
+        let idx = self.exec.add_op(core, anchor);
         if !self.clock.schedule_op(key, idx) {
             return Err(Error::Refused("two operator events at one key".to_owned()));
         }
@@ -3417,9 +3429,41 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
         self.embedder_actions.insert(name.into(), Box::new(action));
     }
 
-    /// What became of every operator event so far, by index.
+    /// What became of the operator events so far, by index: every one (the default), or those
+    /// [`set_op_states`](Self::set_op_states) keeps, from index
+    /// [`op_states_first`](Self::op_states_first) on (the state of op `i` is at
+    /// `i - op_states_first()`).
     pub fn op_states(&self) -> Vec<OpState> {
         self.exec.op_states()
+    }
+
+    /// The index of the oldest operator event whose state [`op_states`](Self::op_states) still
+    /// reports: how many it dropped from its head.
+    pub fn op_states_first(&self) -> usize {
+        self.exec.op_states_first()
+    }
+
+    /// What the history of operator events keeps (`docs/design/event-order.md`): every op's
+    /// state ([`Keep::All`], the default), the newest `n` (a ring: the oldest go,
+    /// [`op_states_first`](Self::op_states_first)) or none. An op still pending applies either
+    /// way; what an applied op did is never kept, only its state. It applies at once, also while
+    /// the network runs, and is not journalled.
+    ///
+    /// Refused ([`Error::Refused`]) for a bound on a split network: its sites agree on op
+    /// indices and report every op.
+    pub fn set_op_states(&mut self, keep: Keep) -> Result<()> {
+        if keep.is_bounded() && self.panel.is_split() {
+            return Err(Error::Refused(
+                "a split (multi-site) network keeps every operator event's state".to_owned(),
+            ));
+        }
+        self.exec.set_op_states(keep);
+        Ok(())
+    }
+
+    /// What the history of operator events keeps ([`set_op_states`](Self::set_op_states)).
+    pub fn op_states_keep(&self) -> Keep {
+        self.exec.op_states_keep()
     }
 
     /// Adds (or replaces) the operator rule for the transmission with this causal digest: it

@@ -93,7 +93,12 @@ A timed placement in the past is refused (`Error::Refused`). Events an operator 
 carry its key as their cause, so they sort after it and stay distinct from its anchor's own
 consequences. Existing keys keep their order (their pre number is 0), so placing nothing
 changes nothing. `Network::op_states` reports each operator event as `Pending`, `Applied`,
-`Unreached` or `Failed` (the device or the topology refused it).
+`Unreached` or `Failed` (the device or the topology refused it), every one or the newest that
+`Network::set_op_states` keeps ([links.md](links.md#what-a-network-records)). An op applies
+once: what it does is held until then and dropped after, only its state stays. The count of ops
+anchored before a key is kept while that key's instant is not over; an op placed before a key
+of an instant already over (which cannot meet its anchor any more, whatever its pre number)
+counts from 1 again.
 
 Three kinds of operator event act on a device's life rather than the topology, and one on the
 embedder's own state ([topology-and-infra.md](topology-and-infra.md#faults-pause-crash-and-embedder-actions)):

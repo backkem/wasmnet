@@ -763,3 +763,85 @@ fn a_split_network_applies_an_extension_op_by_name_on_the_devices_site() {
         matches!(&states[nobody], OpState::Failed { message, .. } if message == "no device `nobody`")
     );
 }
+
+/// A network with a sender, a receiver and a link between them, an operator event of each kind
+/// a long-running page places (stdin typed, a link change, an action the network applies
+/// itself) every 5 ns, and every record set to `keep`. Runs it `chunks` times 350 ns (a whole
+/// number of every period, so each chunk ends in the same phase) and answers what it holds after
+/// each.
+fn held_over(chunks: u64, keep: Keep) -> Vec<std::collections::BTreeMap<&'static str, usize>> {
+    let fake = Fake::new();
+    let mut network = Network::new(&fake, 1);
+    network.set_capture_defaults(crate::CaptureOptions::default().keep(keep));
+    network.set_frame_log(keep).unwrap();
+    network.set_journal(keep).unwrap();
+    network.set_output_defaults(keep);
+    network.set_op_states(keep).unwrap();
+    network.register_action("noop", |_, _| Ok(()));
+    let tx = network.device("tx", "tick=10;tx").unwrap();
+    let rx = network.device("rx", "tick=7").unwrap();
+    let link = network
+        .link(tx.port(0), rx.port(0))
+        .unwrap()
+        .latency(1)
+        .id();
+    let mut held = Vec::new();
+    for chunk in 0..chunks {
+        let from = chunk * 350;
+        for t in (from..from + 350).step_by(5) {
+            add(
+                &mut network,
+                Op::stdin(rx, b"x".to_vec()),
+                Placement::StartOf(t + 1),
+            );
+            add(
+                &mut network,
+                Op::Latency {
+                    link,
+                    ns: 1 + t % 3,
+                },
+                Placement::EndOf(t + 2),
+            );
+            add(
+                &mut network,
+                Op::action("noop", named("rx"), String::new()),
+                Placement::StartOf(t + 3),
+            );
+        }
+        network.run_until(from + 350).unwrap();
+        held.push(network.retained().into_iter().collect());
+    }
+    held
+}
+
+/// The law behind a page that runs for hours: with every record bounded, a network holds the
+/// same once it is warm, however long it goes on, its operator events included (what an applied
+/// op did goes; its state goes with the history's ring).
+#[test]
+fn a_bounded_run_holds_the_same_however_long_it_runs() {
+    let held = held_over(40, Keep::Newest(16));
+    let warm = &held[4];
+    for (chunk, now) in held.iter().enumerate().skip(5) {
+        assert_eq!(now, warm, "chunk {chunk}");
+    }
+    assert_eq!(warm["ops.states"], 16);
+    assert_eq!(warm["ops.pending"], 0);
+    assert_eq!(warm["net.network_ops"], 0);
+}
+
+/// Keeping every record, the op history is what grows, by a state an op: what an applied op did
+/// is not kept, and nothing else grows with the ops.
+#[test]
+fn keeping_every_record_an_applied_op_leaves_only_its_state() {
+    let held = held_over(6, Keep::All);
+    let (first, last) = (&held[1], &held[5]);
+    assert_eq!(last["ops.states"] - first["ops.states"], 4 * 70 * 3);
+    for name in [
+        "ops.pending",
+        "net.network_ops",
+        "ops.anchors",
+        "clock.queue",
+    ] {
+        assert_eq!(first[name], last[name], "{name}");
+    }
+}

@@ -41,7 +41,8 @@ link's series (`SeriesOptions`, `Network::link_series`), and what a network reco
 `Network::capture_statistics`, `pcap::Interface::statistics` and `statistics_at`; the frame
 log's `Network::set_frame_log`, `frame_log`, `frames_dropped`; the journal's
 `Network::set_journal`, `journal_keep`, `journal_first`; a device's output,
-`DeviceOptions::output`, `Network::set_output_defaults`, `set_output`, `output_from`) with
+`DeviceOptions::output`, `Network::set_output_defaults`, `set_output`, `output_from`; the
+operator events' history, `Network::set_op_states`, `op_states_keep`, `op_states_first`) with
 the `wasmnet-link-end/1` end descriptions (`pcap::LinkEnd`) and the notes a capture carries
 (`LinkMut::capture_notes`, `Network::set_capture_notes`, `LinkInfo::capture_notes`,
 `pcap::Capture::comments`, `pcap::check_notes`) ([design/links.md](design/links.md)). So are

@@ -11,6 +11,9 @@
 //!
 //! There is no tokio runtime, no real timer and no thread in the simulation path.
 
+mod ops;
+
+use ops::{OpSlot, Ops};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -236,15 +239,6 @@ pub enum OpState {
     },
 }
 
-struct OpSlot {
-    op: CoreOp,
-    /// For an op anchored before an event: that event's key.
-    anchor: Option<EventKey>,
-    state: OpState,
-    /// A control call's answer slot (the device answers in the op's own rounds).
-    reply: Option<Arc<dyn crate::ext::ControlAnswer>>,
-}
-
 /// The multi-actor executor behind [`crate::Network`].
 pub(crate) struct Executor {
     clock: VirtualClock,
@@ -260,8 +254,8 @@ pub(crate) struct Executor {
     initialised: bool,
     /// Phase-1 rounds in the current processing context.
     round: u32,
-    /// Operator events, by index.
-    ops: Vec<OpSlot>,
+    /// Operator events: those not applied yet, and what became of them.
+    ops: Ops,
     /// A stoppable run returned at a boundary and nothing has touched the world since: resuming
     /// pops the next event directly, exactly as an uninterrupted run would.
     at_boundary: bool,
@@ -289,7 +283,7 @@ impl Executor {
             stats: Stats::default(),
             initialised: false,
             round: 0,
-            ops: Vec::new(),
+            ops: Ops::new(),
             at_boundary: false,
             network_pending: None,
             derived_pending: None,
@@ -325,39 +319,57 @@ impl Executor {
     /// Registers operator event `op` (queued separately by the caller under its key) and
     /// returns its index.
     pub(crate) fn add_op(&mut self, op: CoreOp, anchor: Option<EventKey>) -> usize {
-        self.ops.push(OpSlot {
-            op,
-            anchor,
-            state: OpState::Pending,
-            reply: None,
-        });
-        self.ops.len() - 1
+        let now = self.clock.now();
+        self.ops.add(Some(OpSlot { op, anchor }), now)
     }
 
-    /// The states of every operator event, by index.
+    /// Registers an operator event another site of a split network applies: it takes an index
+    /// and stays pending here.
+    pub(crate) fn add_op_elsewhere(&mut self) -> usize {
+        let now = self.clock.now();
+        self.ops.add(None, now)
+    }
+
+    /// How many operator events were placed so far.
+    pub(crate) fn op_count(&self) -> usize {
+        self.ops.count()
+    }
+
+    /// The states of the operator events the history keeps, from
+    /// [`op_states_first`](Self::op_states_first) on.
     pub(crate) fn op_states(&self) -> Vec<OpState> {
-        self.ops
-            .iter()
-            .map(|o| {
-                let refused = o.reply.as_ref().and_then(|r| r.refusal());
-                match (&o.state, refused) {
-                    (OpState::Applied { at, events }, Some(message)) => OpState::Failed {
-                        at: *at,
-                        events: *events,
-                        message,
-                    },
-                    (s, _) => s.clone(),
-                }
-            })
-            .collect()
+        self.ops.states()
+    }
+
+    /// The index of the oldest operator event whose state is kept.
+    pub(crate) fn op_states_first(&self) -> usize {
+        self.ops.first()
+    }
+
+    /// What the history of operator events keeps.
+    pub(crate) fn op_states_keep(&self) -> crate::Keep {
+        self.ops.keep()
+    }
+
+    pub(crate) fn set_op_states(&mut self, keep: crate::Keep) {
+        self.ops.set_keep(keep);
     }
 
     /// How many operator events are anchored before `anchor` so far.
     pub(crate) fn ops_before(&self, anchor: &EventKey) -> u32 {
-        self.ops
-            .iter()
-            .filter(|o| o.anchor.as_ref() == Some(anchor))
-            .count() as u32
+        self.ops.before(anchor)
+    }
+
+    /// What the executor's operator events hold (for the tests that a long run holds only
+    /// what it must).
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> Vec<(&'static str, usize)> {
+        let mut out = vec![
+            ("exec.actors", self.actors.len()),
+            ("exec.crashed", self.crashed.len()),
+        ];
+        out.extend(self.ops.retained());
+        out
     }
 
     /// Runs like [`run`](Self::run) with no deadline, but checks `stop` at every event boundary
@@ -637,25 +649,28 @@ impl Executor {
 
     /// Marks operator event `i` as refused (the device or the topology said no).
     pub(crate) fn fail_op(&mut self, i: usize, message: String) {
-        if let OpState::Applied { at, events } = self.ops[i].state {
-            self.ops[i].state = OpState::Failed {
-                at,
-                events,
-                message,
-            };
+        if let Some(&OpState::Applied { at, events }) = self.ops.state(i) {
+            self.ops.set_state(
+                i,
+                OpState::Failed {
+                    at,
+                    events,
+                    message,
+                },
+            );
         }
     }
 
     /// Leaves operator event `i` to another site of a split network: pending here, as an op at
     /// another site's device that was never queued.
     pub(crate) fn leave_op(&mut self, i: usize) {
-        self.ops[i].state = OpState::Pending;
+        self.ops.set_state(i, OpState::Pending);
     }
 
     /// Gives operator event `i` a reply slot (a name-resolved control call, answered in its
     /// rounds).
     pub(crate) fn set_op_reply(&mut self, i: usize, reply: Arc<dyn crate::ext::ControlAnswer>) {
-        self.ops[i].reply = Some(reply);
+        self.ops.set_reply(i, reply);
     }
 
     /// Runs the current instant to idle without popping any event: used for control calls
@@ -834,17 +849,19 @@ impl Executor {
     /// An operator event fired. An anchored one applies only if its anchor is the
     /// very next event; otherwise the anchor never occurred in this branch.
     fn apply_op(&mut self, i: usize, at: Nanos) {
-        let Some(slot) = self.ops.get(i) else {
+        // It applies once: what it does goes now, only its state stays (as long as the history
+        // keeps it).
+        let Some(slot) = self.ops.take(i) else {
             return;
         };
         if let Some(anchor) = &slot.anchor
             && self.clock.next_key().as_ref() != Some(anchor)
         {
-            self.ops[i].state = OpState::Unreached { at };
+            self.ops.set_state(i, OpState::Unreached { at });
             return;
         }
         let events = self.stats.events;
-        match slot.op.clone() {
+        match slot.op {
             CoreOp::LinkState { link, up } => {
                 for (device, port) in self
                     .panel
@@ -869,11 +886,15 @@ impl Executor {
                 bytes,
             } => self.panel.transmit(&self.clock, device, port, bytes),
             CoreOp::Control { device, .. } if self.actors[device].paused => {
-                self.ops[i].state = OpState::Failed {
-                    at,
-                    events,
-                    message: format!("`{}` is paused", self.actors[device].name),
-                };
+                let message = format!("`{}` is paused", self.actors[device].name);
+                self.ops.set_state(
+                    i,
+                    OpState::Failed {
+                        at,
+                        events,
+                        message,
+                    },
+                );
                 return;
             }
             CoreOp::Control { device, call } => {
@@ -882,7 +903,7 @@ impl Executor {
                 let call = call.call();
                 let reply = call.answer();
                 self.actors[device].inbox.push(Command::Control(call));
-                self.ops[i].reply = Some(reply);
+                self.ops.set_reply(i, reply);
             }
             CoreOp::Stdin { device, bytes } => {
                 self.actors[device].inbox.push(Command::Stdin(bytes));
@@ -890,12 +911,7 @@ impl Executor {
             // Applied by the network before this event's rounds (the run returns it).
             CoreOp::Network(j) => self.network_pending = Some((i, j)),
         }
-        self.ops[i].state = OpState::Applied { at, events };
-        // An op is applied once: its bytes are not kept for the rest of the run (an embedder
-        // that types a line every second would otherwise grow the network by every line).
-        if let CoreOp::Stdin { bytes, .. } | CoreOp::Inject { bytes, .. } = &mut self.ops[i].op {
-            *bytes = Vec::new();
-        }
+        self.ops.set_state(i, OpState::Applied { at, events });
     }
 
     /// Nothing left to pop (or nothing before `until`): decide the end state.
