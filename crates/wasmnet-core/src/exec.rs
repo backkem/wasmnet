@@ -891,6 +891,11 @@ impl Executor {
             CoreOp::Network(j) => self.network_pending = Some((i, j)),
         }
         self.ops[i].state = OpState::Applied { at, events };
+        // An op is applied once: its bytes are not kept for the rest of the run (an embedder
+        // that types a line every second would otherwise grow the network by every line).
+        if let CoreOp::Stdin { bytes, .. } | CoreOp::Inject { bytes, .. } = &mut self.ops[i].op {
+            *bytes = Vec::new();
+        }
     }
 
     /// Nothing left to pop (or nothing before `until`): decide the end state.
