@@ -403,7 +403,14 @@ await step("a bounded run's records stay flat: each capture a ring of its newest
   const mib = (n) => Math.round((n / 2 ** 20) * 10) / 10;
   if (grown(bs) > 65_536) throw new Error(`the bounded run grew ${grown(bs)} bytes after its first third: ${bs.map(mib).join(', ')} MiB`);
   if (us.at(-1) - bs.at(-1) < 8 * 2 ** 20) throw new Error(`the unbounded run ends at ${mib(us.at(-1))} MiB, the bounded one at ${mib(bs.at(-1))} MiB: ${us.map(mib).join(', ')}`);
-  return { samples: bs.length, boundedMiB: [mib(bs[0]), mib(bs.at(-1))], unboundedMiB: [mib(us[0]), mib(us.at(-1))], links: bl.map((l) => `${l.kept.join('+')} kept, ${l.dropped.join('+')} dropped`) };
+  return {
+    samples: bs.length,
+    boundedMiB: [mib(bs[0]), mib(bs.at(-1))],
+    boundedGrownAfterFirstThird: grown(bs),
+    unboundedMiB: [mib(us[0]), mib(us.at(-1))],
+    links: bl.map((l) => `${l.kept.join('+')} kept, ${l.dropped.join('+')} dropped`),
+    ops: `${u.ops} applied in each run; bounded history kept ${bo.length} states from op ${b.opStatesFirst}, unbounded ${uo.length}`,
+  };
 });
 
 /** A run's records (`records` in worker.ts), parsed; its events of `kind` on `device`. */
