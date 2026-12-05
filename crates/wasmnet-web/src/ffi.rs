@@ -26,7 +26,8 @@
 //! The network exports (`wn_network_new`, `wn_add_device`, `wn_link`, `wn_step`, `wn_finish`,
 //! `wn_journal*`, `wn_link_*`, `wn_add_op`, `wn_op_states`, `wn_costs`, `wn_pcap`, `wn_counters`,
 //! `wn_command`, `wn_schedule_command`, `wn_invoke`, `wn_schedule_invoke`, `wn_stdout`,
-//! `wn_output_from`, `wn_set_*`) hold the network for their whole call, and several call into
+//! `wn_output_from`, `wn_set_*`, `wn_edge_frames`) hold the network for their whole call, and
+//! several call into
 //! JavaScript while they do (`wn_add_device` instantiates, `wn_step`, `wn_finish`, `wn_counters`,
 //! `wn_command` and `wn_invoke` run devices). JavaScript must not call a network export from
 //! inside one of those imports, also
@@ -582,6 +583,45 @@ pub extern "C" fn wn_link_with(
     match with_network(|n| n.link_with(a, b, &setup)) {
         Ok(Ok(id)) => i32::try_from(id.index()).unwrap_or(i32::MAX),
         Ok(Err(e)) => fail(e),
+        Err(e) => fail(e),
+    }
+}
+
+/// Makes port `port` of device `dev` an edge of the network (`on` 1), or no longer one (`on` 0):
+/// the frames sent towards it are kept for `wn_edge_frames` ([`Network::set_edge`]). Answers 0,
+/// or -1 with the message in the result. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_set_edge(dev: u32, port: u32, on: u32) -> i32 {
+    settled(with_network(|n| {
+        n.set_edge(DeviceId::from_index(dev as usize).port(port), on != 0)
+    }))
+}
+
+/// Takes the frames sent towards the edge ports since the last call, in transmit order, as a
+/// `value` in the result: a list of records `device` (u32), `port` (u32), `at` (u64, the virtual
+/// time it was transmitted at) and `bytes`. Answers its length, or -1. Never calls JavaScript.
+#[unsafe(no_mangle)]
+pub extern "C" fn wn_edge_frames() -> i32 {
+    let frames = with_network(|n| {
+        Value::List(
+            n.take_edge_frames()
+                .into_iter()
+                .map(|f| {
+                    Value::record(vec![
+                        (
+                            "device",
+                            Value::U32(u32::try_from(f.port.device.index()).unwrap_or(u32::MAX)),
+                        ),
+                        ("port", Value::U32(f.port.port)),
+                        ("at", Value::U64(f.at)),
+                        ("bytes", Value::Bytes(f.bytes)),
+                    ])
+                })
+                .collect(),
+        )
+    });
+    match frames {
+        Ok(v) => set_result(codec::encode_value(&v)),
         Err(e) => fail(e),
     }
 }

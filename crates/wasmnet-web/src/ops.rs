@@ -376,14 +376,21 @@ pub fn op(v: &Value) -> Result<(Op, Placement), String> {
 /// op, value, at }` is the extension's op from its parser (`Network::parse_op`), timed at the
 /// device called `device` when it applies (`Op::extension_at_named`: a device that an earlier
 /// op or a controller creates is found by its name; none of that name then fails the op). The
-/// page's `wn_add_op` builds every operator event with it.
+/// page's `wn_add_op` builds every operator event with it. An `inject` at a device index the
+/// network does not have is refused here: the core takes a device id as given.
 pub fn op_in<R: wasmnet_core::Runtime + ?Sized>(
     network: &wasmnet_core::Network<'_, R>,
     v: &Value,
 ) -> Result<(Op, Placement), String> {
-    op_with(v, &|device, kind, v| {
+    let (op, placement) = op_with(v, &|device, kind, v| {
         Ok(Op::extension_at_named(device, network.parse_op(kind, v)?))
-    })
+    })?;
+    if let Op::Inject { from, .. } = &op
+        && !network.devices().contains(&from.device)
+    {
+        return Err(format!("no device {}", from.device.index()));
+    }
+    Ok((op, placement))
 }
 
 /// [`op`], with the operator events of the network's extensions: `{ kind: 'extension',

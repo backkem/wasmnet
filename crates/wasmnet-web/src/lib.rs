@@ -72,5 +72,5 @@ pub mod runtime;
 pub(crate) mod ffi;
 
 pub use host::{CallEnd, Instance, JsHost};
-pub use network::{Network, RunOutcome};
+pub use network::{EdgeFrame, Network, RunOutcome};
 pub use runtime::{Entropy, JsRuntime, Registry};

@@ -6,16 +6,67 @@
 //! promises, outside the network's actor polls, so a run is a loop of [`Network::step`]s with
 //! the JavaScript event loop settling in between (the protocol is in the crate docs), and
 //! [`Network::finish`] reads the outcome at the end.
+//!
+//! # Edges
+//!
+//! A native embedder wires a network to the outside with the transmit hook and
+//! [`Op::Inject`]. In a page the binding does it: [`Network::set_edge`] names a port whose
+//! incoming frames are handed out ([`Network::take_edge_frames`]), and an `inject` operator
+//! event from that port puts a frame in. The frames handed out are copies: the network carries
+//! them on as before, so a run records the same bytes with edges as without them, and the
+//! frames put in are operator events, recorded and replayed as natively.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmnet_core::{
-    CaptureOptions, DeviceCommand, DeviceConfig, DeviceId, DeviceOptions, FrameRecord, Guard,
-    Impairments, JournalEntry, Keep, LinkId, Nanos, Op, Outcome, Placement, PortRef, SimConfig,
-    Stats,
+    CaptureOptions, DeviceCommand, DeviceConfig, DeviceId, DeviceOptions, FrameAction, FrameRecord,
+    Guard, Impairments, JournalEntry, Keep, LinkId, Nanos, Op, Outcome, Placement, PortRef,
+    SimConfig, Stats, Transmit,
 };
 
 use crate::host::JsHost;
 use crate::ops::LinkSetup;
 use crate::runtime::{JsRuntime, Registry};
+
+/// A frame the network sent towards an edge port ([`Network::set_edge`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EdgeFrame {
+    /// The edge port it was sent towards.
+    pub port: PortRef,
+    /// The virtual time it was transmitted at: its frame record's `sent_at`.
+    pub at: Nanos,
+    /// The frame as it enters the wire (after a frame rule that replaced it).
+    pub bytes: Vec<u8>,
+}
+
+/// The edge ports and the frames sent towards them that were not taken yet, shared with the
+/// transmit hook.
+#[derive(Default)]
+struct Edges {
+    ports: BTreeSet<PortRef>,
+    out: Vec<EdgeFrame>,
+}
+
+impl Edges {
+    /// The transmit hook's work: a copy of a transmission towards an edge port, never a verdict.
+    fn observe(&mut self, t: &Transmit<'_>) {
+        if !self.ports.contains(&t.to) {
+            return;
+        }
+        let bytes = match t.rule {
+            Some(FrameAction::Drop) => return,
+            Some(FrameAction::Replace(bytes)) => bytes.clone(),
+            _ => t.bytes.to_vec(),
+        };
+        self.out.push(EdgeFrame {
+            port: t.to,
+            at: t.at,
+            bytes,
+        });
+    }
+}
 
 /// How a run ended, as [`Network::finish`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +90,9 @@ pub struct Network<H: JsHost + Clone + Unpin + 'static> {
     sim: Option<wasmnet_core::Network<'static, JsRuntime<H>>>,
     failure: Option<(Nanos, String)>,
     steps: u64,
+    /// The edges ([`set_edge`](Self::set_edge)); the transmit hook is installed while there is
+    /// at least one.
+    edges: Arc<Mutex<Edges>>,
 }
 
 impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
@@ -58,6 +112,7 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
             sim: Some(sim),
             failure: None,
             steps: 0,
+            edges: Arc::default(),
         }
     }
 
@@ -259,6 +314,71 @@ impl<H: JsHost + Clone + Unpin + 'static> Network<H> {
                 RunOutcome::Failed { at, message }
             }
         }
+    }
+
+    /// Makes `port` an edge of the network (`on`), or no longer one. Every frame transmitted
+    /// towards an edge port is copied, in transmit order, for
+    /// [`take_edge_frames`](Self::take_edge_frames), with the virtual time it was transmitted at;
+    /// frames put in at the same port are `Op::inject(port, bytes)`, as if its device had sent
+    /// them. Refuses a device or port that does not exist.
+    ///
+    /// The copy is taken as the frame enters the wire, so the link's latency, impairments, MTU
+    /// and state do not apply to it, and a frame rule's verdict does (a dropped frame is not
+    /// handed out, a replaced one is handed out as replaced). The network carries the frame on to
+    /// the port as on any link: the device holding an edge port is a stand-in for the outside (a
+    /// switch with one port drops what it gets).
+    ///
+    /// The edges are a transmit hook ([`wasmnet_core::Network::set_transmit_hook`]), installed
+    /// while there is at least one edge: an embedder that installs its own through
+    /// [`sim_mut`](Self::sim_mut) replaces it, and the next change to the edges replaces that
+    /// one. The hook only copies, never answers a verdict, so the network records the same bytes
+    /// as without it.
+    pub fn set_edge(&mut self, port: PortRef, on: bool) -> Result<(), String> {
+        let sim = self.sim_ref();
+        if !sim.devices().contains(&port.device) {
+            return Err(format!("no device {}", port.device.index()));
+        }
+        if !sim.ports(port.device).iter().any(|p| p.id == port.port) {
+            return Err(format!(
+                "device `{}` has no port {}",
+                sim.device_name(port.device),
+                port.port
+            ));
+        }
+        let any = {
+            let mut edges = self.edges.lock().unwrap_or_else(PoisonError::into_inner);
+            if on {
+                edges.ports.insert(port);
+            } else {
+                edges.ports.remove(&port);
+            }
+            !edges.ports.is_empty()
+        };
+        let hook = any.then(|| {
+            let edges = Arc::clone(&self.edges);
+            let hook: wasmnet_core::TransmitHook = Arc::new(move |t: &Transmit<'_>| {
+                edges
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .observe(t);
+                None
+            });
+            hook
+        });
+        self.sim_mut().set_transmit_hook(hook);
+        Ok(())
+    }
+
+    /// The frames sent towards the edge ports since the last call, in transmit order. They wait
+    /// here until taken.
+    pub fn take_edge_frames(&self) -> Vec<EdgeFrame> {
+        std::mem::take(
+            &mut self
+                .edges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .out,
+        )
     }
 
     /// Every device, in creation order.

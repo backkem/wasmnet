@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use wasmnet_core::{DeclaredPort, DeviceConfig, DeviceId, Level, Nanos, Outcome, Record, pcap};
+use wasmnet_core::{
+    DeclaredPort, DeviceConfig, DeviceId, Level, Nanos, Op, Outcome, Placement, PortRef, Record,
+    pcap,
+};
 use wasmnet_web::{CallEnd, Entropy, Instance, JsHost, Network, Registry, RunOutcome, codec};
 use wasmnet_wire::Direction;
 
@@ -79,7 +82,7 @@ impl JsHost for FakeJs {
         _: &DeviceConfig,
     ) -> Result<Instance, String> {
         let instance = match component {
-            "pinger" | "echo" | "crasher" => Instance::default().ports(vec![port(0)]),
+            "pinger" | "echo" | "crasher" | "stub" => Instance::default().ports(vec![port(0)]),
             "napper" => Instance::default()
                 .ports(vec![port(0)])
                 .apps(vec!["nap".to_owned()])
@@ -102,6 +105,8 @@ impl JsHost for FakeJs {
             // Re-entrant: the actor is mid-poll while the "guest" transmits.
             "echo" => r.transmit(dev, port, frame.to_vec()),
             "crasher" => return Err("boom".to_owned()),
+            // A stand-in for the outside at an edge: it takes what it gets and says nothing.
+            "stub" => {}
             _ => {
                 r.log(dev, Level::Info, format!("got {} bytes", frame.len()));
                 r.event(
@@ -424,4 +429,172 @@ fn an_async_trap_reported_later_fails_the_network() {
     };
     assert_eq!(at, 5_000_000);
     assert!(message.contains("unreachable"), "{message}");
+}
+
+// ---- edges ---------------------------------------------------------------------------------
+
+/// Everything a run records, as bytes: the journal, every link's capture and the frame log.
+fn records(net: &Network<FakeJs>) -> (Vec<u8>, Vec<Vec<u8>>, String) {
+    let pcaps = net.links().into_iter().map(|l| net.pcap(l)).collect();
+    (
+        codec::encode_journal(&net.journal()),
+        pcaps,
+        format!("{:?}", net.frames()),
+    )
+}
+
+/// A pinger towards a stand-in `e`, and beside them a pinger and an echo: with `edge`, `e`'s
+/// port is an edge.
+fn beside_an_edge(edge: bool) -> (Network<FakeJs>, PortRef) {
+    let (js, mut net) = network(11);
+    let a = net.device("a", "pinger", DeviceConfig::new()).unwrap();
+    let e = net.device("e", "stub", DeviceConfig::new()).unwrap();
+    let c = net.device("c", "pinger", DeviceConfig::new()).unwrap();
+    let d = net.device("d", "echo", DeviceConfig::new()).unwrap();
+    net.link(a.port(0), e.port(0), 1_000_000).unwrap();
+    net.link(c.port(0), d.port(0), 1_000_000).unwrap();
+    if edge {
+        net.set_edge(e.port(0), true).unwrap();
+    }
+    drive(&js, &mut net, None);
+    (net, e.port(0))
+}
+
+#[test]
+fn an_edge_hands_out_what_is_sent_towards_it_and_records_nothing_new() {
+    let (with, port) = beside_an_edge(true);
+    let (without, _) = beside_an_edge(false);
+    // The network carries on exactly as without the edge: same journal, captures and frame log.
+    assert_eq!(records(&with), records(&without));
+    // Only the frame towards the edge port, at the instant it was transmitted, with its bytes.
+    let towards: Vec<_> = with.frames().into_iter().filter(|f| f.to == port).collect();
+    assert_eq!(towards.len(), 1);
+    let out = with.take_edge_frames();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (out[0].port, out[0].at, &out[0].bytes),
+        (port, towards[0].sent_at, &towards[0].bytes)
+    );
+    // Taken once.
+    assert!(with.take_edge_frames().is_empty());
+    assert!(without.take_edge_frames().is_empty());
+}
+
+#[test]
+fn an_edge_refuses_what_does_not_exist_and_can_be_removed() {
+    let (js, mut net) = network(5);
+    let a = net.device("a", "pinger", DeviceConfig::new()).unwrap();
+    let e = net.device("e", "stub", DeviceConfig::new()).unwrap();
+    net.link(a.port(0), e.port(0), 1_000_000).unwrap();
+    let nine = DeviceId::from_index(9).port(0);
+    assert_eq!(net.set_edge(nine, true).unwrap_err(), "no device 9");
+    assert_eq!(
+        net.set_edge(e.port(3), true).unwrap_err(),
+        "device `e` has no port 3"
+    );
+    net.set_edge(e.port(0), true).unwrap();
+    net.set_edge(e.port(0), false).unwrap();
+    drive(&js, &mut net, None);
+    assert!(net.take_edge_frames().is_empty());
+    // A frame put in at a device the network does not have is refused when added.
+    let inject = |device: u32| {
+        codec::Value::record(vec![
+            ("kind", codec::Value::str("inject")),
+            ("at", codec::Value::U64(5_000_000)),
+            ("device", codec::Value::U32(device)),
+            ("port", codec::Value::U32(0)),
+            ("bytes", codec::Value::Bytes(vec![0; 60])),
+        ])
+    };
+    let refused = wasmnet_web::ops::op_in(net.sim(), &inject(9)).unwrap_err();
+    assert_eq!(refused, "no device 9");
+    assert!(wasmnet_web::ops::op_in(net.sim(), &inject(1)).is_ok());
+}
+
+/// How long the driver takes to carry a frame from one network's edge to the other's.
+const CARRY: Nanos = 500_000;
+
+/// A frame put in, as the driver placed it: its instant and bytes.
+type Put = (Nanos, Vec<u8>);
+
+/// Network A (a pinger and its edge stand-in) and network B (an edge stand-in and an echo), each
+/// with its edge port. With `puts`, the frames are placed up front and no edge is set.
+fn halves(puts: Option<&[Vec<Put>; 2]>) -> [(FakeJs, Network<FakeJs>, PortRef); 2] {
+    let (ja, mut a) = network(21);
+    let pinger = a.device("a", "pinger", DeviceConfig::new()).unwrap();
+    let ea = a.device("ea", "stub", DeviceConfig::new()).unwrap();
+    a.link(pinger.port(0), ea.port(0), 1_000_000).unwrap();
+    let (jb, mut b) = network(22);
+    let eb = b.device("eb", "stub", DeviceConfig::new()).unwrap();
+    let echo = b.device("b", "echo", DeviceConfig::new()).unwrap();
+    b.link(eb.port(0), echo.port(0), 1_000_000).unwrap();
+    let mut both = [(ja, a, ea.port(0)), (jb, b, eb.port(0))];
+    for (i, (_, net, port)) in both.iter_mut().enumerate() {
+        match puts {
+            None => net.set_edge(*port, true).unwrap(),
+            Some(puts) => {
+                for (at, bytes) in &puts[i] {
+                    net.sim_mut()
+                        .add_op(Op::inject(*port, bytes.clone()), Placement::StartOf(*at))
+                        .unwrap();
+                }
+            }
+        }
+    }
+    both
+}
+
+#[test]
+fn two_networks_joined_at_their_edges_talk_and_replay_from_what_was_put_in() {
+    // Live: both run in windows of half the carry time; after each window the driver puts every
+    // frame that left one network into the other, `CARRY` after it left (always after now).
+    let mut live = halves(None);
+    let mut puts: [Vec<Put>; 2] = [Vec::new(), Vec::new()];
+    let end = 10_000_000;
+    let mut t = 0;
+    while t < end {
+        t += CARRY / 2;
+        for (js, net, _) in live.iter_mut() {
+            drive(js, net, Some(t));
+        }
+        for from in 0..2 {
+            let to = 1 - from;
+            for f in live[from].1.take_edge_frames() {
+                let at = f.at + CARRY;
+                assert!(at > live[to].1.now());
+                let port = live[to].2;
+                live[to]
+                    .1
+                    .sim_mut()
+                    .add_op(Op::inject(port, f.bytes.clone()), Placement::StartOf(at))
+                    .unwrap();
+                puts[to].push((at, f.bytes));
+            }
+        }
+    }
+    // The probe left A at 0, was put into B at 0.5 ms, echoed at 1.5 ms, put back into A at
+    // 2 ms and reached the pinger at 3 ms.
+    assert_eq!(puts[1].iter().map(|p| p.0).collect::<Vec<_>>(), [CARRY]);
+    assert_eq!(puts[0].iter().map(|p| p.0).collect::<Vec<_>>(), [2_000_000]);
+    assert_eq!(
+        puts[0][0].1, puts[1][0].1,
+        "the echo carries the probe back"
+    );
+    assert_eq!(events(&live[0].1, "pong"), [(3_000_000, "a".to_owned())]);
+    // A frame put in is a transmission from the edge port, recorded like any other.
+    let from_edge: Vec<_> = live[1]
+        .1
+        .frames()
+        .into_iter()
+        .filter(|f| f.from == live[1].2)
+        .map(|f| f.sent_at)
+        .collect();
+    assert_eq!(from_edge, [CARRY]);
+
+    // Replayed: the same frames placed up front, no edges, one run each to the same end.
+    let mut replay = halves(Some(&puts));
+    for (i, (js, net, _)) in replay.iter_mut().enumerate() {
+        drive(js, net, Some(t));
+        assert_eq!(records(net), records(&live[i].1), "network {i}");
+    }
 }
