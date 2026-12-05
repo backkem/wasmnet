@@ -241,6 +241,60 @@ keep in step, which is what this avoids; a thin typed wrapper over `Network.op` 
 where an embedder wants one. Embedder actions and extensions' ops carry Rust closures and values
 and stay Rust-only (`wasmnet_web::Network::sim_mut`).
 
+## Edges
+
+A native embedder wires a network to the outside with two points of the core: a transmit hook
+that takes each frame sent towards a port it chose, and `Op::Inject`, which puts a frame in at
+that port as if its device had sent it. The port belongs to a stand-in for the outside, usually
+a switch with one port. A transmit hook is a Rust closure, so a page cannot install one; the
+binding installs one for it. An embedder that carries frames over its own transport (a data
+channel to a network in another tab, say) uses both directions:
+
+```js
+const out = await net.device('out', 'switch', { ports: '1' }); // the outside's stand-in
+net.link(router.port(1), out.port(0), 1_000n);
+net.setEdge(out.port(0));                // frames sent towards it are handed out
+await net.run({
+  deadline,
+  onEdge: (frames) => { for (const f of frames) channel.send(f.bytes); }, // { device, port, at, bytes }
+});
+// a frame from the other side: put in at the same port, after now()
+net.op({ kind: 'inject', ...out.port(0), bytes, at: net.now() + 1n });
+```
+
+- **What is handed out.** `setEdge(port)` (`wn_set_edge`) makes the port an edge;
+  `wasmnet_web::Network::set_edge` installs a transmit hook while there is at least one edge.
+  The hook copies every transmission whose far end is an edge port, in transmit order, with the
+  instant it was transmitted at, and answers no verdict. A frame rule's verdict applies to the
+  copy (a dropped frame is not handed out, a replaced one is handed out replaced). The copy is
+  taken where the frame enters the wire, so the edge link's latency, impairments, MTU and state
+  do not apply to it: the embedder's transport is the rest of the way. The page sees no other
+  frame and changes none.
+- **When.** The copies wait in the simulator until taken (`edgeFrames()`, `wn_edge_frames`).
+  `run`'s `onEdge` takes them after every step and once more after the event loop settled,
+  before virtual time moves on: what was transmitted at instant `t` reaches the page while
+  `now()` is still `t`. From `onEdge` the page may add operator events, as from `onJournal`.
+- **Putting in.** The existing `inject` operator event, at the edge port. `wn_add_op` refuses an
+  `inject` at a device index the network does not have (the core takes the index as given).
+- **What a run records.** The network still carries every frame to the stand-in, so the hook
+  changes nothing the network records: a run with edges has the journal, captures and frame log
+  of the same run without them, and a network that never sets an edge never installs the hook.
+  A frame put in is an operator event, as natively: its state in the history of operator events
+  (`opStates()`), and its bytes in the edge link's capture and frame log as a transmission from
+  the edge port. Like every applied operator event it keeps only its state, so the bytes the page
+  put in are kept as the capture keeps them (all of them by default).
+- **Replay.** Frames put in are the run's inputs, and the network keeps them as natively: not as
+  a list to replay. The page keeps its own list of what it put in (port, instant, bytes, in
+  order); placing the same `inject` events, in the same order, in the same network at the same
+  seed, without edges and before the run, gives the same records. That holds when each frame
+  was put in at an instant after `now()`: an operator event at the start of the current instant,
+  placed after some of that instant's events ran, applies after them, while the same event placed
+  up front applies before them. The page test's step "edges" carries a fetch between two halves
+  of one network through `onEdge`, runs it again at the same seed, replays it from the frames it
+  put in, and requires the same records from all three.
+- **Its own hook.** An embedder's own page module that installs a transmit hook through
+  `sim_mut` replaces the edges' hook, and the next `set_edge` replaces its own.
+
 ## Portable imports
 
 An interface an extension serves ([runtime-and-extensions.md](runtime-and-extensions.md#portable-extensions))

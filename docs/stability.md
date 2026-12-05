@@ -63,6 +63,11 @@ versions without notice. Rustdoc and the design notes mark it **embedder surface
   `Op::ResumeDevice`, `Op::CrashDevice`, `DeviceOptions::crash_alone`, `Op::Action` with
   `Network::register_action`, and `NetworkExtension::device_life`
   (`crates/wasmnet-host/tests/faults.rs`);
+- a page's edges, built on the transmit hook and `Op::Inject`
+  ([design/browser.md](design/browser.md#edges)): `wasmnet_web::Network::{set_edge,
+  take_edge_frames}` with `EdgeFrame`, the exports `wn_set_edge` and `wn_edge_frames`, and in the
+  binding `Network.{setEdge, edgeFrames}`, `RunOptions.onEdge` and `EdgeFrame`
+  (`crates/wasmnet-web/tests/fake_js.rs` and the page test's step "edges");
 - multi-site runs (the crate `wasmnet-sites`, and the `Network` methods it builds on:
   `remote_device`, `run_before`, `take_outbox`, `check_remote`, `receive_remote`, `taps`, the
   record tags, with `SyncError`) and the

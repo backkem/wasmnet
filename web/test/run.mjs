@@ -362,6 +362,23 @@ await step('a component added after create: refused before, a device from it aft
   return { entries: JSON.parse(r.usual).journal.length };
 });
 
+await step('edges: frames handed out in order and put in by the page carry a fetch between two halves; the same again, and replayed from what was put in', async () => {
+  const r = (await page.evaluate(() => window.wasmnetScenario('edge', '42'))).notes;
+  const live = JSON.parse(r.live);
+  const done = live.journal.find((e) => e.record === 'event' && e.kind === 'http-get-done');
+  const fields = Object.fromEntries(done?.fields ?? []);
+  if (fields.status !== '200' || fields['body-bytes'] !== '19') throw new Error(`the fetch through the edges: ${JSON.stringify(done)}`);
+  if (r.ordered !== 'true') throw new Error('frames were handed over out of transmit order, or after time moved past them');
+  if (Number(r.toServer) === 0 || Number(r.toClient) === 0) throw new Error(`frames put in: ${r.toServer} towards the server, ${r.toClient} towards the client`);
+  if (r.leftOver !== '0') throw new Error(`${r.leftOver} frames left after the run handed them over`);
+  if (r.again !== r.live) throw new Error(`the same seed again differs: ${firstDifference(r.again, r.live)}`);
+  if (r.replay !== r.live) throw new Error(`the replay without edges differs: ${firstDifference(r.replay, r.live)}`);
+  if (r['refused edge'] !== 'no device 99') throw new Error(`an edge at no device: ${r['refused edge']}`);
+  if (!r['refused port'].includes('has no port 7')) throw new Error(`an edge at no port: ${r['refused port']}`);
+  if (!r['refused inject'].includes('no device 99')) throw new Error(`a frame put in at no device: ${r['refused inject']}`);
+  return { entries: live.journal.length, toServer: Number(r.toServer), toClient: Number(r.toClient), doneAt: String(done.at) };
+});
+
 await step("networks in sequence from an embedder's own export: a seed it computed, devices added from Rust, steps with a wait in its own Suspending import", async () => {
   const r = await page.evaluate(() => window.wasmnetScenario('pad-sequence', '5'));
   const fresh = await page.evaluate((seed) => window.wasmnetScenario('pad-fresh', seed), r.notes.seed);

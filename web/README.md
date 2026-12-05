@@ -55,6 +55,13 @@ those its devices wire included, `setCapture(link, options)` for one, `setFrameL
 device's raw output by offset. The binding decides nothing itself; what the browser backend does not do yet is in
 [docs/known-issues.md](../docs/known-issues.md).
 
+An edge wires the network to the outside, as a native embedder does with a transmit hook and
+`Op::Inject`: `setEdge(port)` hands out every frame sent towards that port (a stand-in, such as a
+switch with one port), in transmit order with the virtual time it left at, to `run`'s `onEdge` or
+`edgeFrames()`, and `op({ kind: 'inject', device, port, bytes, at })` puts a frame in at the same
+port. The network carries on as without the edge, so a run records the same bytes; a run that
+puts frames in replays from the list of what it put in ([docs/design/browser.md](../docs/design/browser.md#edges)).
+
 How it works: [docs/design/browser.md](../docs/design/browser.md).
 
 ## Build and test
@@ -91,6 +98,9 @@ component fetched from a store node, and an ungranted `wasmnet:infra` importer r
 networks in sequence on one module instance (the `sequence` scenario: a network replaced in
 mid-run by `Network.reset`, then the example twice, each equal to the example on a fresh page at
 that seed; `pad-sequence`: an embedder's export that opens its own network, against `pad-fresh`),
+carries a fetch between two halves of one network through their edges (`edge`: frames handed out
+with `onEdge` and put in with `inject`, again at the same seed, and replayed from what was put in,
+each with the same records),
 measures a frame-heavy run (`frames`: a 2 MB fetch, with the plain switch and with the switch
 called through `Suspending` imports, `frames-suspending`), runs a per-device import that answers
 through the device's clock (`device-clock`: the client's `wait-for` served one latency later, and

@@ -15,7 +15,7 @@
 // the network runs.
 
 import { serveRun } from './codelib-web/dist/worker/index.js';
-import { Network, type CommandAnswer, type ComponentSource, type Device, type DeviceDescriptor, type JournalEntry, type Outcome } from './network.js';
+import { Network, type CommandAnswer, type ComponentSource, type Device, type DeviceDescriptor, type EdgeFrame, type JournalEntry, type Outcome, type PortRef } from './network.js';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -23,7 +23,7 @@ export interface Init {
   seed: string;
   simulator: WebAssembly.Module;
   components: Record<string, ComponentSource>;
-  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'added' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded';
+  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'added' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded' | 'edge';
 }
 
 export interface Done {
@@ -277,6 +277,11 @@ serveRun<Init, Done>(async (init, ctx) => {
   if (init.scenario === 'device-clock' || init.scenario === 'device-suspends') {
     const t0 = performance.now();
     const notes = init.scenario === 'device-clock' ? await deviceClock(net) : await deviceSuspends(net);
+    return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
+  }
+  if (init.scenario === 'edge') {
+    const t0 = performance.now();
+    const notes = await edge(net, BigInt(init.seed));
     return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
   }
   if (init.scenario === 'pad-sequence' || init.scenario === 'pad-fresh') {
@@ -704,6 +709,95 @@ async function added(net: Network, components: Record<string, ComponentSource>, 
 }
 
 const ms = (n: number) => BigInt(n) * 1_000_000n;
+
+/** How long the `edge` scenario's page takes to carry a frame from one edge to the other (ns). */
+const CARRY = 200_000n;
+
+/**
+ * The `edge` scenario's network, cut in two halves that meet only at their edges: the example's
+ * server behind one switch, its client behind another, and each switch's last port wired to a
+ * stand-in for the outside (a switch with one port) whose port is the edge.
+ */
+async function halves(net: Network): Promise<[PortRef, PortRef]> {
+  const serverSide = await net.device('sw-a', 'switch', { ports: '2' });
+  const clientSide = await net.device('sw-b', 'switch', { ports: '2' });
+  const edgeA = await net.device('edge-a', 'switch', { ports: '1' });
+  const edgeB = await net.device('edge-b', 'switch', { ports: '1' });
+  const server = await net.device('server', 'node-http-server', { mac: '02:00:00:00:00:01', ipv4: '10.0.0.1/24', 'app.http-server.listen': '0.0.0.0:80' });
+  const client = await net.device('client', 'node-http-get', {
+    mac: '02:00:00:00:00:02',
+    ipv4: '10.0.0.2/24',
+    'hosts.web': '10.0.0.1',
+    'app.http-get.url': 'http://web/',
+    'app.http-get.start': '1ms',
+  });
+  net.link(server.port(0), serverSide.port(0), 150_000n);
+  net.link(client.port(0), clientSide.port(0), 100_000n);
+  net.link(serverSide.port(1), edgeA.port(0), 1_000n);
+  net.link(clientSide.port(1), edgeB.port(0), 1_000n);
+  return [edgeA.port(0), edgeB.port(0)];
+}
+
+/**
+ * The `edge` scenario: a page that carries frames between two edges of one network, as an
+ * embedder carries them over its own transport between two networks. Every frame sent towards
+ * one edge (`onEdge`) is put in at the other `CARRY` later (an `inject` operator event): the
+ * client fetches the page through the page. The run again at the same seed must give the same
+ * records; so must a run without edges in which the frames put in are placed up front, in the
+ * same order (the replay). Also: an edge or an injection at a device that does not exist is
+ * refused.
+ */
+async function edge(net: Network, seed: bigint): Promise<Record<string, string>> {
+  const notes: Record<string, string> = {};
+  const live = async () => {
+    const [a, b] = await halves(net);
+    net.setEdge(a);
+    net.setEdge(b);
+    const puts: { device: number; port: number; at: bigint; bytes: Uint8Array }[] = [];
+    let lastAt = 0n;
+    let ordered = true;
+    const carry = (frames: EdgeFrame[]) => {
+      for (const f of frames) {
+        // In transmit order, and handed over before time moved past the frame's instant.
+        if (f.at < lastAt || f.at !== net.now()) ordered = false;
+        lastAt = f.at;
+        const to = f.device === a.device && f.port === a.port ? b : a;
+        const put = { device: to.device, port: to.port, at: f.at + CARRY, bytes: f.bytes };
+        net.op({ kind: 'inject', ...put });
+        puts.push(put);
+      }
+    };
+    const outcome = await net.run({ onEdge: carry });
+    const to = (p: PortRef) => puts.filter((x) => x.device === p.device && x.port === p.port).length;
+    return { outcome, puts, ordered, toServer: to(a), toClient: to(b) };
+  };
+  const first = await live();
+  notes.live = records(net, first.outcome);
+  notes.ordered = String(first.ordered);
+  notes.toServer = String(first.toServer);
+  notes.toClient = String(first.toClient);
+  notes.leftOver = String(net.edgeFrames().length);
+  net.reset(seed);
+  notes.again = records(net, (await live()).outcome);
+  // The replay: the same network, no edges, the frames put in placed before the run.
+  net.reset(seed);
+  await halves(net);
+  for (const put of first.puts) net.op({ kind: 'inject', ...put });
+  notes.replay = records(net, await net.run());
+  for (const [label, f] of [
+    ['edge', () => net.setEdge({ device: 99, port: 0 })],
+    ['port', () => net.setEdge({ device: 0, port: 7 })],
+    ['inject', () => net.op({ kind: 'inject', device: 99, port: 0, bytes: new Uint8Array(60), at: net.now() + 1n })],
+  ] as const) {
+    try {
+      f();
+      notes[`refused ${label}`] = 'taken';
+    } catch (err) {
+      notes[`refused ${label}`] = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return notes;
+}
 
 /**
  * The `pad-sequence` scenario: an embedder's own export opens a network. The first network (the

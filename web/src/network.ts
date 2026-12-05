@@ -155,11 +155,28 @@ export interface Link {
   name: string;
 }
 
+/**
+ * A frame the network sent towards an edge port (`Network.setEdge`): the port (`device`,
+ * `port`, so the frame is itself a `PortRef`), the virtual time it was transmitted at, and its
+ * bytes as they entered the wire.
+ */
+export interface EdgeFrame extends PortRef {
+  at: bigint;
+  bytes: Uint8Array;
+}
+
 export interface RunOptions {
   /** Stop at this virtual time (ns) instead of running to quiescence. */
   deadline?: bigint;
   /** Called with the journal's new entries after every step. */
   onJournal?: (entries: JournalEntry[]) => void;
+  /**
+   * Called with the frames sent towards the edge ports (`setEdge`), in transmit order, after
+   * every step and after the event loop settled, before virtual time moves on: a frame transmitted
+   * at instant `t` is handed over while `now()` is still `t`. It may put frames in (`op` with
+   * kind `inject`). Without it the frames wait for `edgeFrames()`.
+   */
+  onEdge?: (frames: EdgeFrame[]) => void;
 }
 
 /** The simulator module's exports (crates/wasmnet-web/src/ffi.rs). */
@@ -192,6 +209,8 @@ interface Exports {
   wn_link(devA: number, portA: number, devB: number, portB: number, latency: bigint): number;
   wn_link_with(devA: number, portA: number, devB: number, portB: number, options: number, len: number): number;
   wn_add_op(op: number, len: number): number;
+  wn_set_edge(dev: number, port: number, on: number): number;
+  wn_edge_frames(): number;
   wn_op_states(): number;
   wn_op_states_first(): number;
   wn_costs(): number;
@@ -1291,11 +1310,18 @@ export class Network {
    * at the instant it belongs to; virtual time moves only once JavaScript is idle.
    */
   async run(options: RunOptions = {}): Promise<Outcome> {
-    const { deadline, onJournal } = options;
+    const { deadline, onJournal, onEdge } = options;
+    const handOver = () => {
+      if (!onEdge) return;
+      const frames = this.edgeFrames();
+      if (frames.length > 0) onEdge(frames);
+    };
     const report = () => {
-      if (!onJournal) return;
-      const fresh = this.journalFrom(this.journalNext);
-      if (fresh.length > 0) onJournal(fresh);
+      if (onJournal) {
+        const fresh = this.journalFrom(this.journalNext);
+        if (fresh.length > 0) onJournal(fresh);
+      }
+      handOver();
     };
     const generation = this.generation;
     let ok = await this.step(U64(this.x.wn_now()));
@@ -1307,6 +1333,9 @@ export class Network {
       await settle();
       this.current(generation, 'it ran');
       if (this.panicked !== null) break;
+      // What the guests sent while the loop settled, before time moves past its instant.
+      handOver();
+      this.current(generation, 'it ran');
       if (this.x.wn_take_dirty() !== 0) {
         ok = await this.step(U64(this.x.wn_now()));
         continue;
@@ -1326,6 +1355,31 @@ export class Network {
   /** Current virtual time (ns). */
   now(): bigint {
     return U64(this.x.wn_now());
+  }
+
+  /**
+   * Makes `port` an edge of the network (`on`, the default), or no longer one: every frame
+   * transmitted towards it is copied for `edgeFrames()` (or `run`'s `onEdge`), in transmit
+   * order, with the virtual time it was transmitted at. A frame is put in at the same port with
+   * an operator event, as if the port's device had sent it:
+   * `op({ kind: 'inject', device: port.device, port: port.port, bytes, at })`.
+   *
+   * The device holding an edge port stands in for the outside (a switch with one port): the
+   * network still carries every frame to it, so a run records the same bytes with edges as
+   * without them. The copy is taken as the frame enters the wire: its link's latency,
+   * impairments, MTU and state do not apply to it. A frame put in at an instant after `now()` is
+   * replayed by placing the same operator event, in the same order, in a network without the
+   * edge. Refuses a device or port that does not exist.
+   */
+  setEdge(port: PortRef, on = true): void {
+    if (this.x.wn_set_edge(port.device, port.port, on ? 1 : 0) < 0) throw new Error(this.resultText());
+  }
+
+  /** Takes the frames sent towards the edge ports since they were last taken, in transmit order. */
+  edgeFrames(): EdgeFrame[] {
+    const len = this.x.wn_edge_frames();
+    if (len < 0) throw new Error(this.resultText());
+    return codec.decodeValue(this.result(len)) as EdgeFrame[];
   }
 
   /** The journal from entry `from` on (all of it by default). */
