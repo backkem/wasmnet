@@ -34,6 +34,9 @@ impl Runtime for Host {
             ctx.stdout.clone(),
             ctx.stderr.clone(),
         );
+        if self.system_random {
+            state.use_system_random();
+        }
         state.wire = Some(ctx.wire.clone());
         state.journal = Some(ctx.journal.clone());
         state.config = ctx.config.clone();

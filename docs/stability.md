@@ -70,7 +70,8 @@ versions without notice. Rustdoc and the design notes mark it **embedder surface
   carry frame lengths and capture options; version 2 added impairments
   and the devices and links created while a network runs were added to its records);
 - the extension points (`wasmnet_core::ext`, `HostExtension`, `ControlHandler`,
-  `HostBuilder::unmetered_engine` and `Host::load_unmetered`);
+  `HostBuilder::unmetered_engine` and `Host::load_unmetered`), and `HostBuilder::system_random`
+  (devices' `wasi:random` from the system's generator, for a run that is not replayed);
 - portable extensions ([design/runtime-and-extensions.md](design/runtime-and-extensions.md#portable-extensions)):
   `Interface`, `ImportServer`, `Served`, `DeviceExt::serve`, `NetworkExtension::interfaces`,
   `Status::set_fault`, `DeviceLife::replaced`, `DeviceSetup::seed`, `Network::add_boxed_extension`,

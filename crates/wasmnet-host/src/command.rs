@@ -77,6 +77,9 @@ impl<'h> Sim<'h> {
             stdout.clone(),
             stderr.clone(),
         );
+        if self.host.system_random {
+            state.use_system_random();
+        }
         self.host.init_store(&mut state)?;
         let (linker, metered) = self.host.linker_for(component);
         let mut store = Store::new(component.engine(), state);

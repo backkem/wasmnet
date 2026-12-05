@@ -21,6 +21,8 @@ struct Guests {
     std_probe: Component,
     /// wit-bindgen async command (`wasi:cli/run@0.3`).
     async_probe: Component,
+    /// Where `std_probe` was built, for a host of another kind to load.
+    std_path: PathBuf,
 }
 
 fn guests() -> &'static Guests {
@@ -46,7 +48,8 @@ fn guests() -> &'static Guests {
             .unwrap_or_else(|| root.join("target"));
         let out = target.join("wasm32-wasip2/release");
         let host = Host::new().expect("host");
-        let std_probe = host.load(out.join("clock-probe.wasm")).expect("load");
+        let std_path = out.join("clock-probe.wasm");
+        let std_probe = host.load(&std_path).expect("load");
         let async_probe = host
             .load(out.join("examples/async_probe.wasm"))
             .expect("load");
@@ -54,6 +57,7 @@ fn guests() -> &'static Guests {
             host,
             std_probe,
             async_probe,
+            std_path,
         }
     })
 }
@@ -116,6 +120,42 @@ fn different_seed_changes_entropy_not_time() {
             "{key} must not depend on seed"
         );
     }
+}
+
+/// A host with `system_random`: the same seed twice gives other entropy each time (it is the
+/// system's), and the same clocks (they stay virtual). The seeded host is unchanged by it.
+#[test]
+fn system_random_ignores_the_seed_and_leaves_time_alone() {
+    let g = guests();
+    let host = Host::builder().system_random(true).build().expect("host");
+    let probe = host.load(&g.std_path).expect("load");
+    let run_system = || {
+        let out = host
+            .sim(SimConfig::seeded(42))
+            .run_command("probe", &probe, &[])
+            .expect("run");
+        assert!(out.success, "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("utf-8 stdout")
+    };
+    let (a, b) = (run_system(), run_system());
+    let (seeded, _) = run(&g.std_probe, 42);
+    for key in ["random_u64", "insecure_u64", "insecure_seed"] {
+        let (va, vb, vs) = (values(&a, key), values(&b, key), values(&seeded, key));
+        assert_eq!(va.len(), 2, "{key} missing from:\n{a}");
+        assert!(
+            va.iter().zip(&vb).all(|(x, y)| x != y),
+            "{key}: {va:?} vs {vb:?}"
+        );
+        assert!(
+            va.iter().zip(&vs).all(|(x, y)| x != y),
+            "{key}: {va:?} vs seeded {vs:?}"
+        );
+    }
+    for key in ["monotonic_ns", "wall", "systemtime_ns"] {
+        assert_eq!(values(&a, key), values(&seeded, key), "{key} stays virtual");
+    }
+    // The seeded host still replays.
+    assert_eq!(seeded, run(&g.std_probe, 42).0);
 }
 
 #[test]

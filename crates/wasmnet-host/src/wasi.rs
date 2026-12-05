@@ -2,7 +2,8 @@
 //!
 //! * `now`/`resolution` (p2 + p3, monotonic + wall) and all `wasi:random` interfaces are
 //!   served through `WasiCtxBuilder` hooks backed by [`VirtualClock`] and the sim core's
-//!   [`DeviceEntropy`].
+//!   [`DeviceEntropy`]; with [`crate::HostBuilder::system_random`], `wasi:random` is
+//!   wasmtime-wasi's own (the system's generator) and a run is not replayable.
 //! * Waits are *not* hookable in wasmtime-wasi (49 and 50): p2 `subscribe-duration`/`subscribe-instant`
 //!   and p3 `wait-for`/`wait-until` sleep on real tokio time. We therefore shadow the whole
 //!   `wasi:clocks/monotonic-clock` interface (p2 and p3) with versions whose waits are
@@ -177,6 +178,12 @@ impl WasiView for HostState {
 }
 
 impl HostState {
+    /// `wasi:random`, all of it (`random`, `insecure`, `insecure-seed`), from the system's
+    /// generator instead of the seeded streams ([`crate::HostBuilder::system_random`]).
+    pub(crate) fn use_system_random(&mut self) {
+        *WasiRandomView::random(self) = wasmtime_wasi::random::WasiRandomCtx::default();
+    }
+
     /// A store's state: `argv[0]` is `component`, then `args`; `env` is its environment, in
     /// order (`wasi:cli/environment`, p2 and p3). The guest's stdout and stderr go to the given captures (which may
     /// journal their lines, [`wasmnet_core::Record::Output`]).

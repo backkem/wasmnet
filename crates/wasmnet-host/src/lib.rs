@@ -259,15 +259,19 @@ pub struct Host {
     cache: Option<cache::CompileCache>,
     /// Extra host capabilities, in the order they were added.
     extensions: Vec<Box<dyn HostExtension>>,
+    /// Whether devices' `wasi:random` comes from the system's generator
+    /// ([`HostBuilder::system_random`]).
+    system_random: bool,
 }
 
-/// How a [`Host`] is built ([`Host::builder`]): its extensions, whether it meters fuel, and
-/// whether it has a second engine without fuel.
+/// How a [`Host`] is built ([`Host::builder`]): its extensions, whether it meters fuel,
+/// whether it has a second engine without fuel, and where devices' random bytes come from.
 #[derive(Default)]
 pub struct HostBuilder {
     extensions: Vec<Box<dyn HostExtension>>,
     no_fuel: bool,
     unmetered_engine: bool,
+    system_random: bool,
 }
 
 impl HostBuilder {
@@ -301,6 +305,18 @@ impl HostBuilder {
         self
     }
 
+    /// Whether devices' and commands' `wasi:random` (`random`, `insecure` and `insecure-seed`,
+    /// p2 and p3) come from the system's generator instead of the streams seeded from the
+    /// network's seed and the device's name (off by default). On, a run is not replayable: for
+    /// an embedder that runs devices against the real world (a host paced by the wall clock),
+    /// where a device's keys must not be computable from a 64-bit seed. Nothing else changes:
+    /// clocks stay virtual, and [`HostState::seed`] and every stream the network derives for
+    /// itself (link loss, disk faults, extensions) stay seeded. Embedder surface, unstable.
+    pub fn system_random(mut self, on: bool) -> Self {
+        self.system_random = on;
+        self
+    }
+
     /// Builds the engines and links the extensions.
     pub fn build(self) -> Result<Host> {
         let fuel = !self.no_fuel;
@@ -316,6 +332,7 @@ impl HostBuilder {
             unmetered,
             cache: None,
             extensions: Vec::new(),
+            system_random: self.system_random,
         };
         for extension in self.extensions {
             host = host.link_extension(extension)?;
