@@ -98,7 +98,32 @@ uplink does not fake a reply. Every other IP protocol (and IPv4 fragments) is re
 way (`reason unsupported`). ARP and neighbour discovery reach smoltcp only for the uplink's own
 addresses (in `any_ip` mode it would otherwise claim every address).
 
-**UDP** is refused in this revision (`reason unsupported`); its design is under [Next](#next).
+**UDP.** One host UDP socket per inside endpoint (source address and port), of its family,
+bound to the wildcard address and an ephemeral port: the first datagram an endpoint sends out
+makes the mapping, and every later one leaves from the same host socket, whatever its destination
+(endpoint-independent mapping, RFC 4787). So a real STUN server reached through the uplink as an
+ordinary flow tells the inside the address every peer sees: a correct server-reflexive candidate.
+Each datagram is judged by the egress rules on its own. A datagram that reaches the host socket
+goes to the inside endpoint from its real source, whoever sent it (endpoint-independent
+filtering, what ICE needs; the host's grant still decides whom the socket may hear); nothing
+reaches the inside without a mapping. A mapping lives `uplink.udp-timeout` (30 s) of virtual time
+after its last datagram either way, then its socket is closed (`uplink-flow-closed`, reason
+`idle`). A datagram from the outside larger than the uplink's port carries unfragmented is dropped
+and counted. Up to 64 datagrams wait per mapping while its socket is busy.
+
+**STUN.** A Binding request (RFC 8489) to the uplink's own address, port `uplink.stun-port`
+(3478), is answered without sending anything out, with a Binding success response whose
+XOR-MAPPED-ADDRESS is where its sender's datagrams leave the host: the port of the sender's
+mapping (made by the request if it has none), and as its address `uplink.stun-address` when the
+embedder set one; else the host socket's own address when it is specific; else the address the
+host would send from by its default route, learned once per family without sending anything (a
+UDP socket connected to a documentation address, `192.0.2.1` or `2001:db8::1`, its local address
+read: `wasi:sockets` 0.3 allows it, and the grant must allow that address, or nothing is learned);
+else the family's loopback. So a WebRTC stack inside learns a candidate with no outside server, a
+candidate on the machine's own network; the checks set `uplink.stun-address` to loopback and
+depend on no interface. Only a request without comprehension-required attributes is answered (an
+ICE check with USERNAME is not an address request), for a source that may send UDP at all (a
+`udp` or `any` rule whose `from` holds it).
 
 **IPv4 and IPv6.** Each family passes as itself: an IPv4 flow opens an IPv4 host socket, an IPv6
 flow an IPv6 one. There is no NAT64 or NAT46. A family the host has no route for fails at the
@@ -141,20 +166,24 @@ goes to the router unchanged):
 - `uplink-allow-remove <rule>`: `ok("removed")` or `ok("absent")`; `uplink-allow-removed {rule}`.
   Flows already open stay open.
 - `uplink-rules`: the rules, one per line, in the order they were added.
-- `uplink-flows`: one line per flow, `tcp <from> -> <to> host <host> <state> out <n> in <n>`.
+- `uplink-flows`: one line per flow, `tcp <from> -> <to> host <host> <state> out <n> in <n>`,
+  then one per UDP mapping, `udp <from> -> <first destination or -> host <socket or -> out <n>
+  in <n>`.
 
 **Events** (`wasmnet:link/log.event`, in the router device's journal):
 `uplink-flow-opened {proto, from, to, host}`, `uplink-flow-closed {proto, from, to, bytes-out,
-bytes-in, reason}` (`closed` or `reset`), `uplink-refused {proto, from, to, reason}` (`no-rule`,
-`table-full`, `host-refused`, `host-denied`, `unreachable`, `no-icmp`, `unsupported`,
-`mapped-address`; once per flow by default, `uplink.trace-refused`), `uplink-lookup {name, answers}` (the addresses,
-`nxdomain` or `servfail`), and the rule changes above. At start the image logs the uplink's
-port, MAC, addresses and rule count.
+bytes-in, reason}` (`closed`, `reset`, or `idle` for a UDP mapping), `uplink-refused {proto,
+from, to, reason}` (`no-rule`, `table-full`, `host-refused`, `host-denied`, `unreachable`,
+`no-icmp`, `unsupported`, `mapped-address`; once per flow by default, `uplink.trace-refused`),
+`uplink-lookup {name, answers}` (the addresses, `nxdomain` or `servfail`), and the rule changes
+above. At start the image logs the uplink's port, MAC, addresses and rule count.
 
 **Counters** come after the router's own, in this order: `uplink-rx-frames`, `uplink-tx-frames`,
 `uplink-tcp-flows` (opened, in all), `uplink-flows` (now), `uplink-refused`, `uplink-bytes-out`,
 `uplink-bytes-in`, `uplink-dns-queries`, `uplink-lookups`, `uplink-dns-names`,
-`uplink-dns-waiting`, `uplink-dropped`, `uplink-malformed`, `uplink-rules`.
+`uplink-dns-waiting`, `uplink-dropped`, `uplink-malformed`, `uplink-rules`, `uplink-udp-flows`
+(mappings opened, in all), `uplink-datagrams-out`, `uplink-datagrams-in`, `uplink-stun-answers`.
+`uplink-flows` counts TCP flows and UDP mappings together, and `uplink.max-flows` bounds both.
 
 ## The host's grant
 
@@ -233,27 +262,9 @@ out of a page is a layer 7 matter, for a level of its own.
 Built by `cargo xtask build` at this revision: `uplink.wasm` 605,281 bytes, `uplink-port.wasm`
 90,282 bytes, `router-uplink.wasm` 1,458,841 bytes (the router's 757,651 included).
 
-## Next
+## Not covered
 
-**UDP and STUN** (the next stage):
-
-- One host UDP socket per inside endpoint (source address and port, per family), bound to the
-  wildcard and an ephemeral port: endpoint-independent mapping, so two flows from one inside
-  socket to two outside destinations leave from one host socket, and a real STUN server reached
-  through the uplink as an ordinary flow tells the inside the mapping every peer sees (a correct
-  server-reflexive candidate). Endpoint-independent filtering: a datagram to the host socket from
-  any source the grant allows reaches the inside endpoint, from its real source; nothing reaches
-  the inside without a mapping. An idle timeout on virtual time (`uplink.udp-timeout`, 30 s),
-  refreshed both ways.
-- A STUN Binding request to the uplink's own address (port 3478) is answered with the host
-  socket's address, so a WebRTC stack inside learns a candidate with no outside server: the
-  address is `uplink.stun-address` when set; else the address the host would send from by its
-  default route for that family, learned without sending anything (a UDP socket connected to an
-  outside address and its local address read, where `wasi:sockets` and the grant allow it; skipped
-  otherwise); else the family's loopback. The checks set `uplink.stun-address` to loopback, so
-  they depend on no interface.
-
-Later, not in this rung: an honest ICMP echo out where the platform allows one without privileges
+Not in this rung: an honest ICMP echo out where the platform allows one without privileges
 (Linux's `ping_group_range`, macOS's datagram ICMP sockets, Windows' `IcmpSendEcho`), which
 needs host code beyond `wasi:sockets`; raw protocols; a connect timeout of the uplink's own
 (today the host's); a recorded mode for replays.

@@ -421,6 +421,9 @@ Unknown `uplink.*` keys are errors.
 | `uplink.dns-ttl` | duration, 1s..=86400s | `30s` | How long an answer of the host's lookup is kept, and the TTL it is given. |
 | `uplink.max-flows` | integer, 1..=4096 | `256` | Flows at once; a flow past it is refused (`table-full`). |
 | `uplink.trace-refused` | `first`, `all` or `none` | `first` | `uplink-refused` events: once per flow (protocol, source, destination), every time, or never. |
+| `uplink.udp-timeout` | duration, 1s..=3600s | `30s` | How long a UDP mapping lives without a datagram either way. |
+| `uplink.stun-port` | integer, 1..=65535 but 53, or `off` | `3478` | The UDP port on the uplink's own addresses where it answers STUN Binding requests. |
+| `uplink.stun-address` | IP addresses, at most one per family | none | The address a STUN answer names; without it, the host socket's own address when specific, else the host's default-route source (if the grant allows learning it), else loopback ([uplink.md](uplink.md#flows)). |
 
 Its commands are the router's plus `uplink-allow-add <rule>`, `uplink-allow-remove <rule>`,
 `uplink-rules` and `uplink-flows`; its counters the router's, then `uplink-*`
