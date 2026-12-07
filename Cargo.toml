@@ -12,6 +12,8 @@ members = [
     "components/router",
     "components/store-adapter",
     "components/switch",
+    "components/uplink",
+    "components/uplink-port",
     "components/wan-port",
     "components/apps/*",
     "xtask",

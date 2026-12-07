@@ -1,0 +1,28 @@
+[package]
+name = "wasmnet-uplink-port"
+version = "0.0.0"
+description = "The router's port of the uplink kind: below the router in the router-uplink image, it keeps the frames the router sends on the uplink's port and hides the uplink's keys from the router."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# World `wasmnet:uplink/uplink-port` (wit/uplink): serves the router's `wasmnet:link/wire` and
+# `wasi:config/store`, and exports `wasmnet:uplink/port` to the uplink above the router
+# (compositions/router-uplink.wac, docs/design/uplink.md). `src/lib.rs` is the pure logic, tested
+# inside wasmtime (`cargo test --target wasm32-wasip2 -p wasmnet-uplink-port`); `src/component.rs`
+# is the wit-bindgen glue, left out of test builds.
+
+[lib]
+# The artifact is named after the component, not the package: `uplink-port.wasm`.
+name = "uplink_port"
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

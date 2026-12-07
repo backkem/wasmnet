@@ -1,0 +1,63 @@
+/// The router's uplink: a way out of the network to the host's own sockets, at one edge.
+///
+/// The image `router-uplink` is three components composed (`compositions/router-uplink.wac`):
+///
+/// ```text
+/// host wire, config ─▶ uplink-port ─▶ router (unchanged) ─▶ uplink ─▶ the device's exports
+/// ```
+///
+/// The router is the plain `router` component, byte for byte. One of its ports is the uplink's
+/// (`port<N>.uplink = component`): `uplink-port` serves the router's `wasmnet:link/wire` and
+/// keeps the frames sent on that port for the uplink, and serves its `wasi:config/store`
+/// without the uplink's keys. `uplink` calls the router's `device`, `counters` and `commands`
+/// in the host's place and exports them as the image's own; behind port N it is an IP stack that
+/// ends every TCP flow and opens a host socket to the flow's original destination, maps UDP
+/// flows onto host sockets, answers names with the host's lookup and STUN Binding requests
+/// with a host socket's address (`docs/design/uplink.md`). Its keys are in
+/// `docs/design/configuration.md`.
+///
+/// The image imports `wasi:sockets@0.3.0`, which only a native host that grants them serves
+/// (`wasmnet-host`'s `HostSockets`); a page does not.
+package wasmnet:uplink@0.1.0;
+
+/// Exported by `uplink-port`, imported by `uplink`: the frames the router sent on the uplink's
+/// port. Both functions are synchronous, never block and never call back into either component.
+interface port {
+    use wasmnet:link/types@0.1.0.{port-id, frame};
+
+    /// The router port the uplink sits behind (`port<N>.uplink = component`), or `none` when the
+    /// configuration names none (the image then has no way out, and its router runs as the plain
+    /// one does).
+    uplink-port: func() -> option<port-id>;
+
+    /// Takes every frame the router transmitted on the uplink's port since the last call, oldest
+    /// first. The caller owns them; `uplink-port` keeps nothing.
+    take: func() -> list<frame>;
+}
+
+/// `uplink-port`: below the router. Every frame the router transmits on another port goes to
+/// the host's `wire` at once, unchanged; the configuration it serves the router is the host's
+/// without `port<N>.uplink` and the `uplink.*` keys.
+world uplink-port {
+    import wasmnet:link/wire@0.1.0;
+    import wasi:config/store@0.2.0-rc.1;
+    export wasmnet:link/wire@0.1.0;
+    export wasi:config/store@0.2.0-rc.1;
+    export port;
+}
+
+/// `uplink`: above the router. It imports the router's exports and exports the image's: an async
+/// device (`wasmnet:link/counted-async-device`) with `wasmnet:control/commands`, whose `ports`
+/// are the router's without the uplink's port.
+world uplink {
+    import wasmnet:link/device@0.1.0;
+    import wasmnet:link/counters@0.1.0;
+    import wasmnet:control/commands@0.1.0;
+    import port;
+    import wasmnet:link/log@0.1.0;
+    import wasi:config/store@0.2.0-rc.1;
+    export wasmnet:link/device@0.1.0;
+    export wasmnet:link/lifecycle@0.1.0;
+    export wasmnet:link/counters@0.1.0;
+    export wasmnet:control/commands@0.1.0;
+}

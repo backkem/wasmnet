@@ -1,0 +1,52 @@
+[package]
+name = "wasmnet-uplink"
+version = "0.0.0"
+description = "The router's way out to the host's sockets: an IP stack behind one router port that ends every flow and opens it again on the host, in the router-uplink image."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# World `wasmnet:uplink/uplink` (wit/uplink): above the router in the router-uplink image
+# (compositions/router-uplink.wac, docs/design/uplink.md). It calls the router's exports in the
+# host's place, and behind the router's uplink port it is a smoltcp stack in a transparent mode
+# whose flows go out on the host's `wasi:sockets@0.3.0`. `src/lib.rs` and its modules are the pure
+# logic, tested natively and inside wasmtime (`cargo test --target wasm32-wasip2 -p
+# wasmnet-uplink`); `src/component.rs` is the wit-bindgen glue and the driver task, left out of
+# test builds.
+
+[lib]
+# The artifact is named after the component, not the package: `uplink.wasm`.
+name = "uplink"
+crate-type = ["cdylib"]
+
+[dependencies]
+wasmnet-wire = { path = "../../crates/wasmnet-wire" }
+thiserror.workspace = true
+# `start` spawns the driver task, and the sync exports (another component-model task) wake it.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "inter-task-wakeup"] }
+# Virtual `wasi:clocks@0.3`, the seeded `wasi:random@0.3`, and the host's `wasi:sockets@0.3`.
+wasip3 = { workspace = true, features = ["std"] }
+# The netstack's smoltcp, with a subset of its features, so that building both changes neither
+# (cargo unifies features): no `std`, no `log`, no `phy-*`. `auto-icmp-echo-reply` answers pings
+# to the uplink's own addresses (the pre-filter in `src/packet.rs` passes no other echo).
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "multicast",
+    "socket-tcp",
+    "socket-tcp-reno",
+    "auto-icmp-echo-reply",
+    "iface-max-addr-count-4",
+    "iface-max-multicast-group-count-16",
+    "iface-max-route-count-64",
+] }
+
+[dev-dependencies]
+# Runs inside wasmtime too (wasm32-wasip2 has std and getrandom support).
+proptest = { workspace = true }
+
+[lints]
+workspace = true

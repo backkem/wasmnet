@@ -1962,6 +1962,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmnet-uplink"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "smoltcp",
+ "thiserror",
+ "wasip3",
+ "wasmnet-wire",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
+name = "wasmnet-uplink-port"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
 name = "wasmnet-wan-port"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,546 @@
+//! The uplink's configuration, read from the host's `wasi:config/store` with `get-all` (the
+//! router's keys and the uplink's together: the uplink reads the router's address on its port).
+//!
+//! The uplink's own keys are `port<N>.uplink` and `uplink.*`; `uplink-port` hides them from the
+//! router. Unknown `uplink.*` keys are errors, as the router's unknown keys are.
+//!
+//! | key | value | default |
+//! |---|---|---|
+//! | `port<N>.uplink` | `component`: router port N is the uplink's (one port at most) | none: no way out |
+//! | `uplink.ipv4` | the uplink's IPv4 address, in router port N's IPv4 prefix | the prefix's lowest host address that is not the router's |
+//! | `uplink.ipv6` | the uplink's IPv6 address, in router port N's IPv6 prefix | likewise |
+//! | `uplink.mac` | the uplink's MAC | `02:75:70:00:00:00` plus N |
+//! | `uplink.allow` | egress rules, a list ([`crate::rules`]) | none: nothing goes out |
+//! | `uplink.host-loopback` | inside addresses, at most one per family, whose flows go to the host's loopback (`127.0.0.1`, `::1`) | none |
+//! | `uplink.dns-ttl` | how long an answer of the host's lookup is kept and the TTL it is given | `30s` |
+//! | `uplink.max-flows` | flows at once, 1..=4096 | `256` |
+//! | `uplink.trace-refused` | `uplink-refused` events: `first` (once per flow), `all` or `none` | `first` |
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use wasmnet_wire::{MacAddr, parse_duration};
+
+use crate::rules::{Rule, parse_rule};
+
+/// Most flows a configuration may allow.
+pub const MAX_FLOWS: u32 = 4096;
+/// Most egress rules.
+pub const MAX_RULES: usize = 256;
+
+/// A config value that could not be used. The component logs it and traps.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("config {key}={value:?}: expected {expected}")]
+    Invalid {
+        key: String,
+        value: String,
+        expected: String,
+    },
+    #[error("config {key}: unknown key")]
+    Unknown { key: String },
+    #[error("config: {0}")]
+    Other(String),
+}
+
+fn invalid(key: &str, value: &str, expected: &str) -> ConfigError {
+    ConfigError::Invalid {
+        key: key.to_owned(),
+        value: value.to_owned(),
+        expected: expected.to_owned(),
+    }
+}
+
+/// An IP prefix: an address and a length, host bits kept as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Prefix {
+    pub addr: IpAddr,
+    pub len: u8,
+}
+
+impl Prefix {
+    /// `10.0.0.0/8`, `fd00::/8`; a bare address is a host prefix.
+    pub fn parse(text: &str) -> Option<Prefix> {
+        let (addr, len) = match text.split_once('/') {
+            Some((a, l)) => (a.parse::<IpAddr>().ok()?, Some(l)),
+            None => (text.parse::<IpAddr>().ok()?, None),
+        };
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let len = match len {
+            Some(l) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) && l.len() <= 3 => {
+                l.parse::<u8>().ok()?
+            }
+            Some(_) => return None,
+            None => max,
+        };
+        (len <= max).then_some(Prefix { addr, len })
+    }
+
+    /// Whether `ip` is in the prefix (the same family only).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(p), IpAddr::V4(a)) => {
+                let mask = mask32(self.len);
+                u32::from(p) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(p), IpAddr::V6(a)) => {
+                let mask = mask128(self.len);
+                u128::from(p) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+fn mask32(len: u8) -> u32 {
+    if len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(len.min(32)))
+    }
+}
+
+fn mask128(len: u8) -> u128 {
+    if len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(len.min(128)))
+    }
+}
+
+/// How many `uplink-refused` events to report (one can be one per packet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trace {
+    /// Once per flow (protocol, source address, destination).
+    #[default]
+    First,
+    All,
+    None,
+}
+
+/// One side of the uplink's link to the router, per family: the router's address on its port,
+/// the prefix, and the uplink's own address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Side<A> {
+    pub router: A,
+    pub len: u8,
+    pub uplink: A,
+}
+
+/// The uplink's configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The router port the uplink sits behind.
+    pub port: u32,
+    pub mac: MacAddr,
+    /// The IP MTU of the router's port (`port<N>.mtu`).
+    pub mtu: u16,
+    pub ipv4: Option<Side<Ipv4Addr>>,
+    pub ipv6: Option<Side<Ipv6Addr>>,
+    pub allow: Vec<Rule>,
+    /// Inside addresses whose flows go to the host's loopback: (IPv4, IPv6).
+    pub host_loopback: (Option<Ipv4Addr>, Option<Ipv6Addr>),
+    pub dns_ttl_ns: u64,
+    pub max_flows: u32,
+    pub trace_refused: Trace,
+}
+
+/// The router port `pairs` give the uplink (`port<N>.uplink = component`), if any. More than one,
+/// or another value, is an error.
+pub fn uplink_port(pairs: &[(String, String)]) -> Result<Option<u32>, ConfigError> {
+    let mut port = None;
+    for (key, value) in pairs {
+        let Some(n) = key
+            .strip_prefix("port")
+            .and_then(|k| k.strip_suffix(".uplink"))
+        else {
+            continue;
+        };
+        let n = port_number(n).ok_or_else(|| ConfigError::Unknown { key: key.clone() })?;
+        if value != "component" {
+            return Err(invalid(key, value, "`component`"));
+        }
+        if port.replace(n).is_some() {
+            return Err(ConfigError::Other(
+                "more than one port<N>.uplink: a router has one uplink".to_owned(),
+            ));
+        }
+    }
+    Ok(port)
+}
+
+fn port_number(n: &str) -> Option<u32> {
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0'))
+    {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// A list value: comma-separated, blanks trimmed, empty items skipped.
+fn list(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The lowest host address of `prefix` that is not `router` (for a /31, the other one).
+fn derive_v4(router: Ipv4Addr, len: u8) -> Option<Ipv4Addr> {
+    if len >= 32 {
+        return None;
+    }
+    let base = u32::from(router) & mask32(len);
+    if len == 31 {
+        return Some(Ipv4Addr::from(u32::from(router) ^ 1));
+    }
+    let size = 1u64 << (32 - u32::from(len));
+    (1..size - 1)
+        .map(|i| Ipv4Addr::from(base.wrapping_add(i as u32)))
+        .find(|a| *a != router)
+}
+
+fn derive_v6(router: Ipv6Addr, len: u8) -> Option<Ipv6Addr> {
+    if len >= 127 {
+        return None;
+    }
+    let base = u128::from(router) & mask128(len);
+    // The subnet-router anycast address (all host bits 0) is not a host address.
+    (1..3u128)
+        .map(|i| Ipv6Addr::from(base.wrapping_add(i)))
+        .find(|a| *a != router)
+}
+
+fn side_v4(key: &str, router: &str, explicit: Option<&str>) -> Result<Side<Ipv4Addr>, ConfigError> {
+    let p = Prefix::parse(router)
+        .filter(|p| p.addr.is_ipv4() && router.contains('/'))
+        .ok_or_else(|| invalid(key, router, "an IPv4 address with a prefix"))?;
+    let IpAddr::V4(r) = p.addr else {
+        return Err(invalid(key, router, "an IPv4 address"));
+    };
+    let uplink = match explicit {
+        Some(v) => {
+            let a: Ipv4Addr = v
+                .parse()
+                .map_err(|_| invalid("uplink.ipv4", v, "an IPv4 address"))?;
+            if a == r || !p.contains(IpAddr::V4(a)) {
+                return Err(invalid(
+                    "uplink.ipv4",
+                    v,
+                    &format!("an address of {p} other than the router's"),
+                ));
+            }
+            a
+        }
+        None => derive_v4(r, p.len).ok_or_else(|| {
+            ConfigError::Other(format!("{key}={router}: no room for the uplink's address"))
+        })?,
+    };
+    Ok(Side {
+        router: r,
+        len: p.len,
+        uplink,
+    })
+}
+
+fn side_v6(key: &str, router: &str, explicit: Option<&str>) -> Result<Side<Ipv6Addr>, ConfigError> {
+    let p = Prefix::parse(router)
+        .filter(|p| p.addr.is_ipv6() && router.contains('/'))
+        .ok_or_else(|| invalid(key, router, "an IPv6 address with a prefix"))?;
+    let IpAddr::V6(r) = p.addr else {
+        return Err(invalid(key, router, "an IPv6 address"));
+    };
+    let uplink = match explicit {
+        Some(v) => {
+            let a: Ipv6Addr = v
+                .parse()
+                .map_err(|_| invalid("uplink.ipv6", v, "an IPv6 address"))?;
+            if a == r || !p.contains(IpAddr::V6(a)) {
+                return Err(invalid(
+                    "uplink.ipv6",
+                    v,
+                    &format!("an address of {p} other than the router's"),
+                ));
+            }
+            a
+        }
+        None => derive_v6(r, p.len).ok_or_else(|| {
+            ConfigError::Other(format!("{key}={router}: no room for the uplink's address"))
+        })?,
+    };
+    Ok(Side {
+        router: r,
+        len: p.len,
+        uplink,
+    })
+}
+
+impl Config {
+    /// The uplink's configuration from the host's pairs (the router's keys included), for the
+    /// uplink behind router port `port`. Every `uplink.*` key is checked; the router's own keys
+    /// are the router's to check, but for the three of port N that the uplink reads.
+    pub fn from_pairs(pairs: &[(String, String)], port: u32) -> Result<Config, ConfigError> {
+        let map: BTreeMap<&str, &str> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        for key in map.keys() {
+            if let Some(name) = key.strip_prefix("uplink.")
+                && !matches!(
+                    name,
+                    "ipv4"
+                        | "ipv6"
+                        | "mac"
+                        | "allow"
+                        | "host-loopback"
+                        | "dns-ttl"
+                        | "max-flows"
+                        | "trace-refused"
+                )
+            {
+                return Err(ConfigError::Unknown {
+                    key: (*key).to_owned(),
+                });
+            }
+        }
+        let get = |k: &str| map.get(k).copied();
+        let k4 = format!("port{port}.ipv4");
+        let k6 = format!("port{port}.ipv6");
+        let ipv4 = get(&k4)
+            .map(|v| side_v4(&k4, v, get("uplink.ipv4")))
+            .transpose()?;
+        let ipv6 = get(&k6)
+            .map(|v| side_v6(&k6, v, get("uplink.ipv6")))
+            .transpose()?;
+        if ipv4.is_none() && get("uplink.ipv4").is_some() {
+            return Err(ConfigError::Other(format!("uplink.ipv4 needs {k4}")));
+        }
+        if ipv6.is_none() && get("uplink.ipv6").is_some() {
+            return Err(ConfigError::Other(format!("uplink.ipv6 needs {k6}")));
+        }
+        if ipv4.is_none() && ipv6.is_none() {
+            return Err(ConfigError::Other(format!(
+                "port{port}.uplink: the port needs {k4} or {k6}, for the uplink's address"
+            )));
+        }
+        let mac = match get("uplink.mac") {
+            Some(v) => v
+                .parse::<MacAddr>()
+                .ok()
+                .filter(|m| m.0[0] & 1 == 0)
+                .ok_or_else(|| invalid("uplink.mac", v, "a unicast MAC address"))?,
+            None => MacAddr([0x02, 0x75, 0x70, 0, 0, port as u8]),
+        };
+        let mtu = match get(&format!("port{port}.mtu")) {
+            Some(v) => v
+                .parse::<u16>()
+                .ok()
+                .filter(|m| (68..=9000).contains(m))
+                .ok_or_else(|| invalid(&format!("port{port}.mtu"), v, "68..=9000"))?,
+            None => 1500,
+        };
+        let mut allow = Vec::new();
+        if let Some(v) = get("uplink.allow") {
+            for item in list(v) {
+                let rule = parse_rule(item).map_err(|e| invalid("uplink.allow", item, &e))?;
+                if !allow.contains(&rule) {
+                    allow.push(rule);
+                }
+            }
+            if allow.len() > MAX_RULES {
+                return Err(invalid("uplink.allow", v, "at most 256 rules"));
+            }
+        }
+        let mut host_loopback = (None, None);
+        if let Some(v) = get("uplink.host-loopback") {
+            for item in list(v) {
+                match item.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(a)) if host_loopback.0.is_none() && usable_v4(a) => {
+                        host_loopback.0 = Some(a)
+                    }
+                    Ok(IpAddr::V6(a)) if host_loopback.1.is_none() && usable_v6(a) => {
+                        host_loopback.1 = Some(a)
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "uplink.host-loopback",
+                            v,
+                            "unicast addresses that are not loopback, at most one per family",
+                        ));
+                    }
+                }
+            }
+        }
+        let dns_ttl_ns = match get("uplink.dns-ttl") {
+            Some(v) => parse_duration(v)
+                .filter(|d| (1_000_000_000..=86_400_000_000_000).contains(d))
+                .ok_or_else(|| invalid("uplink.dns-ttl", v, "a duration from 1s to 86400s"))?,
+            None => 30_000_000_000,
+        };
+        let max_flows = match get("uplink.max-flows") {
+            Some(v) => v
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=MAX_FLOWS).contains(n))
+                .ok_or_else(|| invalid("uplink.max-flows", v, "1..=4096"))?,
+            None => 256,
+        };
+        let trace_refused = match get("uplink.trace-refused") {
+            None | Some("first") => Trace::First,
+            Some("all") => Trace::All,
+            Some("none") => Trace::None,
+            Some(v) => return Err(invalid("uplink.trace-refused", v, "first, all or none")),
+        };
+        Ok(Config {
+            port,
+            mac,
+            mtu,
+            ipv4,
+            ipv6,
+            allow,
+            host_loopback,
+            dns_ttl_ns,
+            max_flows,
+            trace_refused,
+        })
+    }
+
+    /// Whether `ip` is one of the uplink's own addresses (`link_local` is its IPv6 link-local).
+    pub fn is_own(&self, ip: IpAddr, link_local: Ipv6Addr) -> bool {
+        match ip {
+            IpAddr::V4(a) => self.ipv4.is_some_and(|s| s.uplink == a),
+            IpAddr::V6(a) => a == link_local || self.ipv6.is_some_and(|s| s.uplink == a),
+        }
+    }
+}
+
+fn usable_v4(a: Ipv4Addr) -> bool {
+    !(a.is_loopback() || a.is_unspecified() || a.is_broadcast() || a.is_multicast())
+}
+
+fn usable_v6(a: Ipv6Addr) -> bool {
+    !(a.is_loopback() || a.is_unspecified() || a.is_multicast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+        p.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_uplink_takes_the_next_address_of_each_prefix() {
+        let p = pairs(&[
+            ("port1.ipv4", "10.255.255.1/30"),
+            ("port1.ipv6", "fd00:ff::1/64"),
+            ("port1.uplink", "component"),
+        ]);
+        assert_eq!(uplink_port(&p), Ok(Some(1)));
+        let c = Config::from_pairs(&p, 1).unwrap();
+        assert_eq!(c.ipv4.unwrap().uplink, Ipv4Addr::new(10, 255, 255, 2));
+        assert_eq!(
+            c.ipv6.unwrap().uplink,
+            "fd00:ff::2".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(c.mac, MacAddr([2, 0x75, 0x70, 0, 0, 1]));
+        assert!(c.allow.is_empty(), "nothing goes out by default");
+        // The router at .2: the uplink takes .1.
+        let p = pairs(&[("port0.ipv4", "192.0.2.2/24")]);
+        let c = Config::from_pairs(&p, 0).unwrap();
+        assert_eq!(c.ipv4.unwrap().uplink, Ipv4Addr::new(192, 0, 2, 1));
+        // A /31 has two addresses, both hosts.
+        let p = pairs(&[("port0.ipv4", "192.0.2.7/31")]);
+        let c = Config::from_pairs(&p, 0).unwrap();
+        assert_eq!(c.ipv4.unwrap().uplink, Ipv4Addr::new(192, 0, 2, 6));
+    }
+
+    #[test]
+    fn refusals() {
+        let base = [("port1.ipv4", "10.255.255.1/30")];
+        let with = |k: &str, v: &str| {
+            let mut p = pairs(&base);
+            p.push((k.to_owned(), v.to_owned()));
+            Config::from_pairs(&p, 1)
+        };
+        assert!(matches!(
+            with("uplink.nope", "1"),
+            Err(ConfigError::Unknown { .. })
+        ));
+        assert!(
+            with("uplink.ipv4", "10.255.255.1").is_err(),
+            "the router's own"
+        );
+        assert!(
+            with("uplink.ipv4", "10.0.0.9").is_err(),
+            "outside the prefix"
+        );
+        assert!(
+            with("uplink.ipv6", "fd00::2").is_err(),
+            "no IPv6 on the port"
+        );
+        assert!(with("uplink.allow", "tcp dport").is_err());
+        assert!(with("uplink.host-loopback", "127.0.0.1").is_err());
+        assert!(with("uplink.host-loopback", "10.1.0.1,10.1.0.2").is_err());
+        assert!(with("uplink.dns-ttl", "0s").is_err());
+        assert!(with("uplink.max-flows", "0").is_err());
+        assert!(with("uplink.trace-refused", "some").is_err());
+        assert!(Config::from_pairs(&pairs(&[("port1.ipv4", "10.0.0.1/32")]), 1).is_err());
+        assert!(Config::from_pairs(&pairs(&[("port0.ipv4", "10.0.0.1/24")]), 1).is_err());
+        assert!(uplink_port(&pairs(&[("port1.uplink", "page")])).is_err());
+        assert!(
+            uplink_port(&pairs(&[
+                ("port1.uplink", "component"),
+                ("port2.uplink", "component")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn host_loopback_and_rules() {
+        let p = pairs(&[
+            ("port1.ipv4", "10.255.255.1/30"),
+            ("uplink.host-loopback", "198.18.0.1, fd00:ee::1"),
+            (
+                "uplink.allow",
+                "tcp to 198.18.0.1/32 dport 4000, dns, tcp to 198.18.0.1/32 dport 4000",
+            ),
+        ]);
+        let c = Config::from_pairs(&p, 1).unwrap();
+        assert_eq!(
+            c.host_loopback,
+            (
+                Some(Ipv4Addr::new(198, 18, 0, 1)),
+                Some("fd00:ee::1".parse().unwrap())
+            )
+        );
+        assert_eq!(c.allow.len(), 2, "a repeated rule is kept once");
+    }
+
+    #[test]
+    fn prefixes() {
+        let p = Prefix::parse("10.0.0.0/8").unwrap();
+        assert!(p.contains("10.9.8.7".parse().unwrap()));
+        assert!(!p.contains("11.0.0.1".parse().unwrap()));
+        assert!(!p.contains("::1".parse().unwrap()));
+        assert!(Prefix::parse("10.0.0.0/33").is_none());
+        assert!(Prefix::parse("10.0.0.0/").is_none());
+        assert!(
+            Prefix::parse("::/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(
+            Prefix::parse("192.0.2.1").unwrap().to_string(),
+            "192.0.2.1/32"
+        );
+    }
+}
