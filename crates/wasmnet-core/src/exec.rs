@@ -16,8 +16,8 @@ mod ops;
 use ops::{OpSlot, Ops};
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::clock::{Event, EventKey, Nanos, Origin, VirtualClock};
@@ -25,12 +25,22 @@ use crate::device::{Command, Inbox, Status};
 use crate::link::Panel;
 use crate::{Error, Fault, Guard, Outcome};
 
-/// A waker that only records that it fired.
-struct WokenFlag(AtomicBool);
+/// The embedder's waker for wakes from outside a run ([`Executor::set_outside_waker`]), shared
+/// by every actor's flag.
+type Outside = Arc<Mutex<Option<Waker>>>;
+
+/// A waker that records that it fired and, for an actor, also wakes the embedder's outside
+/// waker if one is set.
+struct WokenFlag(AtomicBool, Option<Outside>);
 
 impl WokenFlag {
     fn new(woken: bool) -> Arc<Self> {
-        Arc::new(Self(AtomicBool::new(woken)))
+        Arc::new(Self(AtomicBool::new(woken), None))
+    }
+
+    /// An actor's flag: its wakes also reach `outside`'s waker.
+    fn for_actor(woken: bool, outside: &Outside) -> Arc<Self> {
+        Arc::new(Self(AtomicBool::new(woken), Some(Arc::clone(outside))))
     }
 
     fn take(&self) -> bool {
@@ -40,15 +50,30 @@ impl WokenFlag {
     fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+        // Cloned under the lock and woken after it, so the embedder's waker never runs with
+        // the lock held.
+        let outside = self.1.as_ref().and_then(|o| {
+            o.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .cloned()
+        });
+        if let Some(w) = outside {
+            w.wake();
+        }
+    }
 }
 
 impl Wake for WokenFlag {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.set();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.set();
     }
 }
 
@@ -269,6 +294,8 @@ pub(crate) struct Executor {
     wall: Option<fn() -> u64>,
     /// How many actors are paused.
     paused: usize,
+    /// The embedder's waker for wakes from outside a run, shared by every actor's flag.
+    outside: Outside,
 }
 
 impl Executor {
@@ -290,6 +317,7 @@ impl Executor {
             crashed: std::collections::VecDeque::new(),
             wall: None,
             paused: 0,
+            outside: Arc::default(),
         }
     }
 
@@ -425,6 +453,11 @@ impl Executor {
         self.at_boundary = false;
     }
 
+    /// Sets (or clears) the waker every actor's wake also wakes.
+    pub(crate) fn set_outside_waker(&mut self, waker: Option<Waker>) {
+        *self.outside.lock().unwrap_or_else(PoisonError::into_inner) = waker;
+    }
+
     /// Adds an actor with `number`. It starts out woken, so its first poll happens in the next
     /// round.
     pub(crate) fn add(
@@ -436,7 +469,7 @@ impl Executor {
         future: ActorFuture,
     ) {
         self.at_boundary = false;
-        let flag = WokenFlag::new(true);
+        let flag = WokenFlag::for_actor(true, &self.outside);
         self.push(Slot {
             name: name.to_owned(),
             number,
@@ -606,7 +639,7 @@ impl Executor {
         future: ActorFuture,
     ) {
         self.at_boundary = false;
-        let flag = WokenFlag::new(true);
+        let flag = WokenFlag::for_actor(true, &self.outside);
         let slot = &mut self.actors[i];
         slot.future = Some(future);
         slot.waker = Waker::from(flag.clone());
@@ -956,6 +989,39 @@ impl Executor {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A waker that counts its wakes.
+    struct Count(std::sync::atomic::AtomicU32);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_actors_wake_from_another_thread_reaches_the_outside_waker() {
+        let outside: Outside = Arc::default();
+        let flag = WokenFlag::for_actor(false, &outside);
+        let waker = Waker::from(Arc::clone(&flag));
+        // No outside waker yet: the flag is set, nothing else happens.
+        waker.wake_by_ref();
+        assert!(flag.take());
+        let count = Arc::new(Count(std::sync::atomic::AtomicU32::new(0)));
+        *outside.lock().unwrap() = Some(Waker::from(Arc::clone(&count)));
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        assert!(flag.take(), "the actor's own flag is set");
+        assert_eq!(
+            count.0.load(Ordering::SeqCst),
+            1,
+            "and the embedder was told"
+        );
+        // `block_on`'s flags have no outside waker.
+        let plain = WokenFlag::new(false);
+        Waker::from(Arc::clone(&plain)).wake();
+        assert!(plain.take());
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn idle_future_advances_virtual_time() {

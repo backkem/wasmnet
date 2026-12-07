@@ -63,6 +63,10 @@ versions without notice. Rustdoc and the design notes mark it **embedder surface
   `Op::ResumeDevice`, `Op::CrashDevice`, `DeviceOptions::crash_alone`, `Op::Action` with
   `Network::register_action`, and `NetworkExtension::device_life`
   (`crates/wasmnet-host/tests/faults.rs`);
+- `Network::set_outside_waker`, for an embedder that paces a run and serves a device with real
+  input and output on another thread
+  ([design/runtime-and-extensions.md](design/runtime-and-extensions.md), "A paced run loop and
+  real input"; the unit test `an_actors_wake_from_another_thread_reaches_the_outside_waker`);
 - a page's edges, built on the transmit hook and `Op::Inject`
   ([design/browser.md](design/browser.md#edges)): `wasmnet_web::Network::{set_edge,
   take_edge_frames}` with `EdgeFrame`, the exports `wn_set_edge` and `wn_edge_frames`, and in the

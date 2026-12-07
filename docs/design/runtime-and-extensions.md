@@ -534,6 +534,14 @@ loop runs from an embedder's own export on its module (`wn_pad_run` in
 `promising`); it does not let JavaScript settle between instants, so it suits stepped devices,
 while the binding's `run` serves async ones.
 
+**A paced run loop and real input.** An embedder that paces a run (it sleeps until
+`next_event_time` in real time) and serves a device's import with real input and output on another
+thread completes that device's future outside a run. `Network::set_outside_waker` (embedder
+surface, unstable) gives the network a waker that every device's actor also wakes, from any
+thread, so the loop sleeps until the next event or that wake, then calls `woken_outside` and runs
+again. Wakes inside a run reach it too: the loop runs once more and finds nothing new. The waker
+changes nothing a device does; a run that takes real input is no longer a replay of its seed.
+
 **An embedder's own networks in a page.** An export of the embedder's module may also open the
 network it runs: `wasmnet_web::install::new_network(seed)` replaces the module's network with an
 empty one (the installer runs on it, the page drops everything of the old one), devices added

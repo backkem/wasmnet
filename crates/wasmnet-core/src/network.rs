@@ -3261,6 +3261,17 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
         self.exec.woken_outside();
     }
 
+    /// Gives the network a waker that every device's actor also wakes when it is woken, from
+    /// any thread: an embedder that paces a run (sleeping until
+    /// [`next_event_time`](Self::next_event_time)) learns so that a device's future was
+    /// completed outside a run (an import answered by real input and output on another thread),
+    /// and runs again at once, after [`woken_outside`](Self::woken_outside). Wakes during a run
+    /// reach it too: a paced loop then runs once more and finds nothing new. `None` clears it.
+    /// What a device does is unchanged: the waker only tells the embedder when to run.
+    pub fn set_outside_waker(&mut self, waker: Option<std::task::Waker>) {
+        self.exec.set_outside_waker(waker);
+    }
+
     /// The current event boundary.
     pub fn boundary(&self) -> Boundary {
         Boundary {
