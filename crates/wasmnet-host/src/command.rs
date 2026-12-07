@@ -76,6 +76,7 @@ impl<'h> Sim<'h> {
             &[],
             stdout.clone(),
             stderr.clone(),
+            None,
         );
         if self.host.system_random {
             state.use_system_random();

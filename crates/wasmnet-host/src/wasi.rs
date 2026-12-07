@@ -11,7 +11,9 @@
 //! * Network and filesystem: `wasi:sockets/*` and `wasi:filesystem/*` (p2 and p3) are **not
 //!   linked at all**, so a component that imports them fails to instantiate. A plain std
 //!   wasip2 guest does not import them unless it reaches `std::fs`/`std::net`. An import
-//!   audit can reject such components before they ever get here.
+//!   audit can reject such components before they ever get here. The one exception is a device
+//!   an embedder grants the host's own p3 sockets ([`crate::HostSockets`]): it gets a second
+//!   linker, this one plus wasmtime-wasi's `wasi:sockets@0.3.0` ([`add_sockets_to_linker`]).
 //! * `wasmnet:link/{wire,log}` and `wasi:config/store` are linked for every store. Outside a
 //!   network frames and log records go nowhere and the config is empty.
 //! * stdout and stderr are captured ([`OutputPipe`]); a network device can have their lines
@@ -186,7 +188,9 @@ impl HostState {
 
     /// A store's state: `argv[0]` is `component`, then `args`; `env` is its environment, in
     /// order (`wasi:cli/environment`, p2 and p3). The guest's stdout and stderr go to the given captures (which may
-    /// journal their lines, [`wasmnet_core::Record::Output`]).
+    /// journal their lines, [`wasmnet_core::Record::Output`]). With `sockets`, the store gets the
+    /// host's own sockets as that grant allows ([`crate::HostSockets`]; the linker must serve them).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         clock: &VirtualClock,
         sim_seed: u64,
@@ -195,6 +199,7 @@ impl HostState {
         env: &[(String, String)],
         stdout: OutputCapture,
         stderr: OutputCapture,
+        sockets: Option<&crate::HostSockets>,
     ) -> Self {
         let entropy = DeviceEntropy::new(sim_seed, component);
         let insecure_seed = entropy.insecure_seed_u128();
@@ -211,6 +216,9 @@ impl HostState {
             .secure_random(entropy.secure)
             .insecure_random(entropy.insecure)
             .insecure_random_seed(insecure_seed);
+        if let Some(grant) = sockets {
+            grant.apply(&mut b);
+        }
         Self {
             ctx: b.build(),
             table: ResourceTable::new(),
@@ -402,4 +410,11 @@ impl<U> p3_mono::HostWithStore<U> for VirtualClocks {
         clock.sleep_for(how_long).await;
         Ok(())
     }
+}
+
+/// Adds wasmtime-wasi's own `wasi:sockets@0.3.0` (TCP, UDP, name lookup) to a deterministic
+/// linker: the linker of devices granted [`crate::HostSockets`]. What a store may do with them is
+/// its WASI context's (`HostSockets::apply`).
+pub(crate) fn add_sockets_to_linker(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+    wasmtime_wasi::p3::sockets::add_to_linker(linker)
 }

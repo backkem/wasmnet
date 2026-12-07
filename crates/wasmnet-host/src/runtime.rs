@@ -12,7 +12,15 @@ use wasmtime::component::Component;
 use crate::actor::{App, DeviceActor};
 use crate::bindings::exports::wasmnet::link::{counters, device, lifecycle};
 use crate::wasi::HostState;
-use crate::{Host, runtime_error};
+use crate::{Host, HostSockets, runtime_error};
+
+/// Why device `name` gets no sockets: what grants them.
+fn no_sockets(name: &str) -> String {
+    format!(
+        "{name} imports wasi:sockets: only a host built with HostBuilder::host_sockets(true) \
+         serves them, and only to a device whose options carry a HostSockets grant"
+    )
+}
 
 impl Runtime for Host {
     type Component = Component;
@@ -25,6 +33,9 @@ impl Runtime for Host {
         let name = ctx.name.as_str();
         crate::infra::require_grant(name, component, ctx.infra.is_some())
             .map_err(wasmnet_core::Error::Refused)?;
+        // The host's own sockets, for a device the embedder granted them to (only a host with
+        // sockets carries a grant into the device's context).
+        let grant = ctx.ext.get::<HostSockets>().cloned();
         let mut state = HostState::new(
             &ctx.clock,
             ctx.seed,
@@ -33,6 +44,7 @@ impl Runtime for Host {
             &ctx.env,
             ctx.stdout.clone(),
             ctx.stderr.clone(),
+            grant.as_ref(),
         );
         if self.system_random {
             state.use_system_random();
@@ -43,8 +55,14 @@ impl Runtime for Host {
         state.infra = ctx.infra.clone();
         self.init_store(&mut state)?;
         self.init_device(&mut state, &ctx)?;
-        // The component's own engine: metered, or not (see `Host::load_unmetered`).
-        let (linker, metered) = self.linker_for(component);
+        // The component's own engine: metered, or not (see `Host::load_unmetered`); with a grant,
+        // that engine's linker with the host's sockets.
+        let (linker, metered) = match grant {
+            Some(_) => self
+                .sockets_linker_for(component)
+                .ok_or_else(|| wasmnet_core::Error::Refused(no_sockets(name)))?,
+            None => self.linker_for(component),
+        };
         let mut store = Store::new(component.engine(), state);
         // Its linear memory: measured for its cost report, bounded if it has a limit.
         store.data_mut().memory = Some(crate::wasi::MemoryBudget::new(
@@ -67,7 +85,18 @@ impl Runtime for Host {
                 .map_err(runtime_error)?;
         }
 
-        let pre = linker.instantiate_pre(component).map_err(runtime_error)?;
+        let pre = linker.instantiate_pre(component).map_err(|e| {
+            // A device that imports sockets it was not granted: say how they are granted.
+            let imports_sockets = self
+                .imports(component)
+                .iter()
+                .any(|i| i.starts_with("wasi:sockets/"));
+            if imports_sockets && grant.is_none() {
+                wasmnet_core::Error::Refused(no_sockets(name))
+            } else {
+                runtime_error(e)
+            }
+        })?;
         let device_indices = device::GuestIndices::new(&pre).map_err(runtime_error)?;
         let lifecycle_indices = lifecycle::GuestIndices::new(&pre).ok();
         let counters_indices = counters::GuestIndices::new(&pre).ok();
@@ -158,13 +187,22 @@ impl Runtime for Host {
             status: ctx.status,
             clock: ctx.clock,
         };
-        Ok(DeviceInstance::new(ports, actor.into_future())
+        let mut future = actor.into_future();
+        if grant.is_some() {
+            // Its sockets run on tokio: polled inside wasmtime-wasi's ambient runtime.
+            future = Box::pin(crate::sockets::Ambient(future));
+        }
+        Ok(DeviceInstance::new(ports, future)
             .has_counters(has_counters)
             .exports(interface_exports(component, exports))
             .apps(app_names))
     }
 
     fn install(&self, network: &mut wasmnet_core::Network<'_, Self>) {
+        // A host with sockets reads a device's grant from its options; any other reads none.
+        if self.serves_sockets() {
+            network.add_extension(crate::sockets::SocketGrants);
+        }
         for e in self.extension_hooks() {
             e.install(network);
         }

@@ -120,6 +120,7 @@ mod infra;
 pub mod portable;
 mod reconfigure;
 mod runtime;
+mod sockets;
 mod stdio;
 mod wasi;
 
@@ -146,6 +147,7 @@ pub mod compile_cache {
 }
 pub use command::{CommandOutput, Sim};
 pub use extension::{ControlFuture, ControlHandler, HostExtension};
+pub use sockets::HostSockets;
 
 /// A virtual network of wasmtime component instances (one store each), links between their
 /// ports, and one virtual clock: the sim core's [`sim::Network`] with [`Host`] as its runtime.
@@ -255,6 +257,10 @@ pub struct Host {
     /// The engine and linker of components loaded with
     /// [`load_unmetered`](Host::load_unmetered), if the host was built with one.
     unmetered: Option<(Engine, Linker<HostState>)>,
+    /// With [`HostBuilder::host_sockets`]: the linkers of devices granted [`HostSockets`], for the
+    /// main engine and for the unmetered one (if any): the deterministic linker plus
+    /// wasmtime-wasi's `wasi:sockets@0.3.0`.
+    sockets: Option<(Linker<HostState>, Option<Linker<HostState>>)>,
     /// Precompiled components on disk, if enabled.
     cache: Option<cache::CompileCache>,
     /// Extra host capabilities, in the order they were added.
@@ -272,6 +278,7 @@ pub struct HostBuilder {
     no_fuel: bool,
     unmetered_engine: bool,
     system_random: bool,
+    host_sockets: bool,
 }
 
 impl HostBuilder {
@@ -317,6 +324,16 @@ impl HostBuilder {
         self
     }
 
+    /// Whether the host may grant devices its own sockets (off by default): wasmtime-wasi's
+    /// `wasi:sockets@0.3.0` on the machine's network, served to a device whose options carry a
+    /// [`HostSockets`] grant, and to no other (`docs/design/uplink.md`). Off, nothing changes: no
+    /// linker serves sockets and no grant is read. A run in which a device used them is not a
+    /// replay of its seed. Embedder surface, unstable.
+    pub fn host_sockets(mut self, on: bool) -> Self {
+        self.host_sockets = on;
+        self
+    }
+
     /// Builds the engines and links the extensions.
     pub fn build(self) -> Result<Host> {
         let fuel = !self.no_fuel;
@@ -325,11 +342,24 @@ impl HostBuilder {
         let unmetered = (fuel && self.unmetered_engine)
             .then(|| Host::build_engine(false, &self.extensions))
             .transpose()?;
+        // The sockets linkers start as copies of the deterministic ones; extensions go into all.
+        let sockets = if self.host_sockets {
+            let with = |l: &Linker<HostState>| -> Result<Linker<HostState>> {
+                let mut l = l.clone();
+                wasi::add_sockets_to_linker(&mut l).map_err(runtime_error)?;
+                Ok(l)
+            };
+            let unmetered = unmetered.as_ref().map(|(_, l)| with(l)).transpose()?;
+            Some((with(&linker)?, unmetered))
+        } else {
+            None
+        };
         let mut host = Host {
             engine,
             linker,
             fuel,
             unmetered,
+            sockets,
             cache: None,
             extensions: Vec::new(),
             system_random: self.system_random,
@@ -401,6 +431,15 @@ impl Host {
             extension.add_to_linker(linker).map_err(|e| {
                 runtime_error(e.context(format!("linking host extension `{}`", extension.name())))
             })?;
+        }
+        if let Some((main, unmetered)) = &mut self.sockets {
+            for linker in std::iter::once(main).chain(unmetered.as_mut()) {
+                extension.add_to_linker(linker).map_err(|e| {
+                    runtime_error(
+                        e.context(format!("linking host extension `{}`", extension.name())),
+                    )
+                })?;
+            }
         }
         self.extensions.push(extension);
         Ok(self)
@@ -507,6 +546,26 @@ impl Host {
             Some((engine, linker)) if Engine::same(component.engine(), engine) => (linker, false),
             _ => (&self.linker, self.fuel),
         }
+    }
+
+    /// The linker of a device granted [`HostSockets`] made from `component`, and whether its
+    /// engine meters fuel; `None` on a host without sockets.
+    pub(crate) fn sockets_linker_for(
+        &self,
+        component: &Component,
+    ) -> Option<(&Linker<HostState>, bool)> {
+        let (main, unmetered) = self.sockets.as_ref()?;
+        match (&self.unmetered, unmetered) {
+            (Some((engine, _)), Some(linker)) if Engine::same(component.engine(), engine) => {
+                Some((linker, false))
+            }
+            _ => Some((main, self.fuel)),
+        }
+    }
+
+    /// Whether the host may grant devices its own sockets ([`HostBuilder::host_sockets`]).
+    pub(crate) fn serves_sockets(&self) -> bool {
+        self.sockets.is_some()
     }
 
     /// The component's import names (instances and functions), sorted.
