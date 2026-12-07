@@ -423,7 +423,10 @@ fn usable_v4(a: Ipv4Addr) -> bool {
 }
 
 fn usable_v6(a: Ipv6Addr) -> bool {
-    !(a.is_loopback() || a.is_unspecified() || a.is_multicast())
+    !(a.is_loopback()
+        || a.is_unspecified()
+        || a.is_multicast()
+        || crate::packet::embeds_ipv4(IpAddr::V6(a)))
 }
 
 #[cfg(test)]

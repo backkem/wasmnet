@@ -103,7 +103,10 @@ addresses (in `any_ip` mode it would otherwise claim every address).
 **IPv4 and IPv6.** Each family passes as itself: an IPv4 flow opens an IPv4 host socket, an IPv6
 flow an IPv6 one. There is no NAT64 or NAT46. A family the host has no route for fails at the
 host's connect and reaches the inside as unreachable. Names answer what the host's resolver
-answers, per type, whatever families the host can reach.
+answers, per type, whatever families the host can reach. An IPv6 destination that stands for an
+IPv4 one (IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`) never goes out, whatever the
+rules say (`reason mapped-address`): through it a rule for IPv6 would reach IPv4 destinations no
+IPv4 rule names. The host's grant refuses such addresses too, for every use.
 
 **The host's loopback.** Inside, `127.0.0.1` and `::1` are each device's own. `uplink.host-loopback`
 names inside addresses (at most one per family, off by default) whose flows go to the host's
@@ -143,8 +146,8 @@ goes to the router unchanged):
 **Events** (`wasmnet:link/log.event`, in the router device's journal):
 `uplink-flow-opened {proto, from, to, host}`, `uplink-flow-closed {proto, from, to, bytes-out,
 bytes-in, reason}` (`closed` or `reset`), `uplink-refused {proto, from, to, reason}` (`no-rule`,
-`table-full`, `host-refused`, `host-denied`, `unreachable`, `no-icmp`, `unsupported`; once per
-flow by default, `uplink.trace-refused`), `uplink-lookup {name, answers}` (the addresses,
+`table-full`, `host-refused`, `host-denied`, `unreachable`, `no-icmp`, `unsupported`,
+`mapped-address`; once per flow by default, `uplink.trace-refused`), `uplink-lookup {name, answers}` (the addresses,
 `nxdomain` or `servfail`), and the rule changes above. At start the image logs the uplink's
 port, MAC, addresses and rule count.
 
@@ -177,7 +180,9 @@ network.device_with_options("r0", &host.load("router-uplink.wasm")?, config, opt
   (`allow_ports`) names a destination prefix a device may connect or send to (and hear datagrams
   from); `name_lookup(true)` lets it use the host's resolver. Binding is allowed to the wildcard
   address and an ephemeral port only (what a connect or a first send does by itself); listening
-  and accepting never: nothing reaches a granted device unless it asked first.
+  and accepting never: nothing reaches a granted device unless it asked first. An IPv4-mapped or
+  IPv4-compatible IPv6 address is refused for every use, whatever the grant allows, so no IPv6
+  prefix reaches an IPv4 destination (wasmtime-wasi 50 refuses them too, as `invalid-argument`).
 - **Least host code.** There is no interface of ours between the uplink and the host: the uplink
   imports the standard `wasi:sockets`, and the host serves wasmtime-wasi's implementation, about
   250 lines of grant, wiring and their tests. wasmtime-wasi creates its sockets inside its own

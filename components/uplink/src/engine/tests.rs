@@ -496,3 +496,19 @@ fn junk_from_the_router_never_panics() {
     n.up.poll(0);
     assert!(n.up.counters.malformed > 0);
 }
+
+#[test]
+fn an_ipv6_address_that_stands_for_an_ipv4_one_never_goes_out() {
+    // A rule for every IPv6 destination does not reach IPv4 ones through mapped addresses.
+    let mut n = Net::new(&[("uplink.allow", "tcp to ::/0")]);
+    n.client("[::ffff:198.51.100.7]:443", 40030);
+    n.settle(1);
+    assert!(n.up.take_requests().is_empty(), "no host connect");
+    let refused = n.events("uplink-refused");
+    assert_eq!(refused[0].get("reason"), Some("mapped-address"));
+    assert_eq!(refused[0].get("to"), Some("[::ffff:198.51.100.7]:443"));
+    // An ordinary IPv6 destination still goes.
+    n.client("[2001:db8::7]:443", 40031);
+    n.settle(1);
+    assert_eq!(n.up.take_requests().len(), 1);
+}

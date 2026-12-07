@@ -87,6 +87,20 @@ fn v6_at(b: &[u8], at: usize) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(o))
 }
 
+/// Whether `ip` is an IPv6 address that stands for an IPv4 one: IPv4-mapped (`::ffff:a.b.c.d`) or
+/// IPv4-compatible (`::a.b.c.d`, deprecated; `::` and `::1` are not).
+pub fn embeds_ipv4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(a) => {
+            a.to_ipv4_mapped().is_some()
+                || (matches!(a.segments(), [0, 0, 0, 0, 0, 0, _, _])
+                    && !a.is_unspecified()
+                    && !a.is_loopback())
+        }
+    }
+}
+
 /// The IP packet of a frame (everything after the Ethernet header), trimmed to its own length.
 pub fn ip_packet(frame: &[u8]) -> &[u8] {
     let p = frame.get(14..).unwrap_or_default();

@@ -32,6 +32,20 @@ use wasmnet_core::{ActorFuture, DeviceExt, Fault, NetworkExtension};
 use wasmtime_wasi::WasiCtxBuilder;
 use wasmtime_wasi::sockets::SocketAddrUse;
 
+/// Whether `ip` is an IPv6 address that stands for an IPv4 one: IPv4-mapped (`::ffff:a.b.c.d`) or
+/// IPv4-compatible (`::a.b.c.d`, deprecated; `::` and `::1` are not).
+fn embeds_ipv4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(a) => {
+            a.to_ipv4_mapped().is_some()
+                || (matches!(a.segments(), [0, 0, 0, 0, 0, 0, _, _])
+                    && !a.is_unspecified()
+                    && !a.is_loopback())
+        }
+    }
+}
+
 /// One allowed destination: a prefix and a port range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Allowed {
@@ -67,8 +81,8 @@ impl Allowed {
 /// whether it may use the host's name lookup. Deny by default. Put it in the device's
 /// `DeviceOptions::ext` on a host built with [`crate::HostBuilder::host_sockets`].
 ///
-/// An IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`) matches only an IPv6 prefix that holds
-/// it: grant the IPv4 prefix and the mapped one both if a device uses dual-stack sockets.
+/// An IPv4-mapped (`::ffff:a.b.c.d`) or IPv4-compatible (`::a.b.c.d`) IPv6 address is refused for
+/// every use, whatever the grant allows, so no IPv6 prefix reaches an IPv4 destination.
 ///
 /// Embedder surface, unstable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,9 +116,10 @@ impl HostSockets {
         self
     }
 
-    /// Whether the grant lets the device connect or send to `addr`.
+    /// Whether the grant lets the device connect or send to `addr`: never to an IPv4-mapped or
+    /// IPv4-compatible IPv6 address.
     pub fn allows(&self, addr: SocketAddr) -> bool {
-        self.allow.iter().any(|a| a.contains(addr))
+        !embeds_ipv4(addr.ip()) && self.allow.iter().any(|a| a.contains(addr))
     }
 
     /// Whether the grant lets a device use `addr` for `use_`: a connect or a datagram to an
@@ -116,7 +131,7 @@ impl HostSockets {
                 self.allows(addr)
             }
             SocketAddrUse::TcpBind | SocketAddrUse::UdpBind => {
-                addr.ip().is_unspecified() && addr.port() == 0
+                addr.ip().is_unspecified() && addr.port() == 0 && !embeds_ipv4(addr.ip())
             }
             _ => false,
         }
@@ -196,14 +211,34 @@ mod tests {
         assert!(!g.allows(sa("127.0.0.2:4000")));
         assert!(g.allows(sa("[2001:db8::7]:443")));
         assert!(!g.allows(sa("[2001:db8::7]:80")));
-        assert!(
-            !g.allows(sa("[::ffff:127.0.0.1]:4000")),
-            "a mapped address is IPv6"
-        );
         let all = HostSockets::new()
             .allow("0.0.0.0".parse().unwrap(), 0)
             .allow("::".parse().unwrap(), 0);
         assert!(all.allows(sa("203.0.113.1:1")) && all.allows(sa("[2001:db8::1]:1")));
         assert!(!all.permits(sa("0.0.0.0:0"), SocketAddrUse::TcpListen));
+    }
+
+    #[test]
+    fn no_ipv6_prefix_reaches_an_ipv4_destination() {
+        let v6 = HostSockets::new().allow("::".parse().unwrap(), 0);
+        for a in [
+            "[::ffff:127.0.0.1]:80",
+            "[::ffff:192.168.1.1]:80",
+            "[::127.0.0.1]:80",
+        ] {
+            assert!(!v6.allows(sa(a)), "{a}");
+            for use_ in [
+                SocketAddrUse::TcpConnect,
+                SocketAddrUse::UdpSend,
+                SocketAddrUse::UdpReceive,
+                SocketAddrUse::TcpBind,
+                SocketAddrUse::UdpBind,
+            ] {
+                assert!(!v6.permits(sa(a), use_), "{a} {use_:?}");
+            }
+        }
+        assert!(v6.allows(sa("[2001:db8::1]:80")));
+        assert!(v6.allows(sa("[::1]:80")), "IPv6's own loopback is IPv6");
+        assert!(v6.permits(sa("[::]:0"), SocketAddrUse::UdpBind));
     }
 }

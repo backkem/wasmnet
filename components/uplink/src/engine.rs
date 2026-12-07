@@ -436,6 +436,23 @@ impl Uplink {
             _ if ip.dst.is_multicast() || ip.dst == IpAddr::V4(Ipv4Addr::BROADCAST) => {
                 self.counters.dropped += 1
             }
+            // An IPv6 address that stands for an IPv4 one never goes out, whatever the rules say:
+            // through it an IPv6 rule would reach IPv4 destinations no IPv4 rule names.
+            _ if packet::embeds_ipv4(ip.dst) => {
+                let (proto, port) = match ip.transport {
+                    Transport::Tcp { dport, .. } => ("tcp", dport),
+                    Transport::Udp { dport, .. } => ("udp", dport),
+                    Transport::Icmp { .. } => ("icmp", 0),
+                    Transport::Other { .. } => ("ip", 0),
+                };
+                self.refuse(
+                    proto,
+                    ip.src,
+                    SocketAddr::new(ip.dst, port),
+                    "mapped-address",
+                );
+                self.unreachable(&frame, ip.src, Unreachable::Prohibited);
+            }
             Transport::Tcp {
                 sport,
                 dport,
