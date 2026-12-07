@@ -69,10 +69,13 @@ core itself is built for `wasm32-unknown-unknown` and a browser's engine runs th
   plus virtual time), `wasi:random` from per-device seeded PRNGs, `wasi:cli` with captured
   stdout and stderr and stdin from operator events, `wasi:config/store`, `wasmnet:link` and
   `wasmnet:infra`. `wasi:sockets` and `wasi:filesystem` are not linked: a component that imports
-  them fails to instantiate. `wasi:random/random` is served from the seed on purpose,
-  `get-random-bytes` included: a deliberate departure from WASI 0.3's note that a deterministic
-  environment must omit that function, made so that ordinary programs run unmodified and repeat
-  exactly (so no byte a guest draws here is a secret).
+  them fails to instantiate. The one exception: on a host built with `host_sockets(true)`, a
+  device whose options carry a `HostSockets` grant is linked with wasmtime-wasi's own
+  `wasi:sockets@0.3.0` on the machine's network, within the grant (the router's uplink,
+  [uplink.md](uplink.md#the-hosts-grant); embedder surface). `wasi:random/random` is served
+  from the seed on purpose, `get-random-bytes` included: a deliberate departure from WASI
+  0.3's note that a deterministic environment must omit that function, made so that ordinary
+  programs run unmodified and repeat exactly (so no byte a guest draws here is a secret).
 - **Guards**: each store's fuel is set to its per-instant budget (`Guard::fuel_per_instant`, or
   `DeviceOptions::fuel_per_instant`) the first time its actor runs at a new instant; how to
   choose it is under [Costs](#costs).

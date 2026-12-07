@@ -32,6 +32,8 @@ name, as a composition does: `wac` knows a fabric device as `wasmnet:<name>` and
 | `netstack` | `wasmnet-netstack` | `netstack.wasm` | A smoltcp IP stack: `wasmnet:link` below, `wasi:sockets@0.3.0` and `wasmnet:sockets-ext` above. One per node: every app of a composition shares it. |
 | `switch` | `wasmnet-switch` | `switch.wasm` | A transparent learning Ethernet bridge; blocks and delays between port sets, by config or command (`wasmnet:control`); takes a new aging time, table size, blocks or delays in place (`wasmnet:reconfigure`). |
 | `router` | `wasmnet-router` | `router.wasm` | Routes IPv4 and IPv6 between its ports: ARP, NDP, ICMP errors, static routes, DHCP relay, address translation (NAT44), a packet filter and tunnel ports (Geneve over UDP, or ESP with ChaCha20-Poly1305 for a keyed tunnel; STUN checks, signed when keyed). |
+| `uplink` | `wasmnet-uplink` | `uplink.wasm` | The router's way out to the host's sockets, above the router in `router-uplink`: an IP stack behind one router port that ends every TCP flow and opens it again on the host, answers names with the host's lookup, by egress rules empty by default ([docs/design/uplink.md](../docs/design/uplink.md)). Not a device on its own. |
+| `uplink-port` | `wasmnet-uplink-port` | `uplink-port.wasm` | Below the router in `router-uplink`: keeps the frames the router sends on the uplink's port for the uplink, and hides the uplink's keys from the router. Not a device on its own. |
 | `wan-port` | `wasmnet-wan-port` | `wan-port.wasm` | One end of a bridged WAN link between two sites. |
 
 ## Apps
@@ -64,6 +66,15 @@ An app never runs alone: a composition plugs it into a netstack
 | `reflector` | `wasmnet-reflector` | `reflector.wasm` | Echoes frames back out of the port they came in on. |
 | `store-adapter` | `wasmnet-store-adapter` | `store-adapter.wasm` | An adapter in front of a device: serves a storage contract of the device's own (`wit/test-store`: byte keys, objects by hash) over its disks (`crates/wasmnet-disk`), keys in an order-preserving encoding. |
 | `udp-punch` | `wasmnet-udp-punch` | `udp-punch.wasm` | An app (in `components/apps`): UDP hole punching between two peers through a rendezvous server, for the NAT tests. |
+
+## Composed devices
+
+A fabric device built from several components by a `compositions/<name>.wac` file whose `package`
+line names it `wasmnet:<name>`, built into `<name>.wasm`.
+
+| Name | Parts |
+|---|---|
+| `router-uplink` | `uplink-port`, `router`, `uplink`: the router with a way out to the host's sockets, for a native host that grants them ([docs/design/uplink.md](../docs/design/uplink.md)) |
 
 ## Nodes
 

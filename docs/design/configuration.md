@@ -33,7 +33,8 @@ List items are trimmed of surrounding spaces.
 ### Nodes: the netstack plus apps
 
 A node is the netstack composed with one or more apps by a `compositions/<name>.wac` file,
-built as `node-<name>.wasm`. The node has one config. It holds the netstack's keys, plus each app's keys under `app.<app>.`:
+built as `node-<name>.wasm`. (A composition whose `package` line names it `<name>` instead is a
+composed fabric device, built as `<name>.wasm`: [`router-uplink`](#router-with-an-uplink).) The node has one config. It holds the netstack's keys, plus each app's keys under `app.<app>.`:
 
 * The netstack skips every key that starts with `app.` and rejects every other key it does not
   know.
@@ -400,6 +401,31 @@ Port forwards and allow rules change the same way: `forward-add <forward>`,
 `allow-remove <port> <rule>` (a tunnel's port by the tunnel's name) and `rules`, in the syntax
 above; `mappings` lists the translation table. The behaviours (`nat.mapping` and the rest), the timeouts and which ports translate are
 fixed when the router starts.
+
+### Router with an uplink
+
+`router-uplink.wasm` ([compositions/router-uplink.wac](../../compositions/router-uplink.wac)) is
+the router composed with a way out to the host's sockets ([uplink.md](uplink.md)). Its config
+is one: every router key above, plus the uplink's, which the router never sees. The uplink
+reads router port N's `ipv4`, `ipv6` and `mtu` for its own addresses. Source of truth:
+`Config::from_pairs` in [components/uplink/src/config.rs](../../components/uplink/src/config.rs).
+Unknown `uplink.*` keys are errors.
+
+| Key | Value | Default | Meaning |
+|---|---|---|---|
+| `port<N>.uplink` | `component` | none | Router port N is the uplink's: cabled to nothing but the uplink, hidden from the device's ports. At most one. Port N needs `ipv4` or `ipv6` (with a prefix). Without the key the image is the router and nothing goes out. The plain `router` refuses it. |
+| `uplink.ipv4`, `uplink.ipv6` | an address in port N's prefix | the prefix's lowest host address that is not the router's | The uplink's addresses: the next hop of the routes out (`routes = default via 10.255.255.2`) and the name service's address. |
+| `uplink.mac` | unicast MAC | `02:75:70:00:00:00` plus N | The uplink's MAC on port N. |
+| `uplink.allow` | egress rules, a list: `<any\|tcp\|udp\|dns> [from <prefix>] [to <prefix>] [dport <p>\|<lo>-<hi>]` | none: nothing goes out | Who may go out ([uplink.md](uplink.md#who-may-go-out)). At most 256. |
+| `uplink.host-loopback` | inside IP addresses, at most one per family, not loopback | none | Flows to these addresses go to the host's `127.0.0.1` and `::1`, port for port; the host's grant must allow the loopback too. |
+| `uplink.dns-ttl` | duration, 1s..=86400s | `30s` | How long an answer of the host's lookup is kept, and the TTL it is given. |
+| `uplink.max-flows` | integer, 1..=4096 | `256` | Flows at once; a flow past it is refused (`table-full`). |
+| `uplink.trace-refused` | `first`, `all` or `none` | `first` | `uplink-refused` events: once per flow (protocol, source, destination), every time, or never. |
+
+Its commands are the router's plus `uplink-allow-add <rule>`, `uplink-allow-remove <rule>`,
+`uplink-rules` and `uplink-flows`; its counters the router's, then `uplink-*`
+([uplink.md](uplink.md#who-may-go-out)). The device runs only on a native host that grants it
+the host's sockets (`HostBuilder::host_sockets`, `HostSockets`).
 
 ### WAN port
 

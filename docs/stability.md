@@ -63,6 +63,10 @@ versions without notice. Rustdoc and the design notes mark it **embedder surface
   `Op::ResumeDevice`, `Op::CrashDevice`, `DeviceOptions::crash_alone`, `Op::Action` with
   `Network::register_action`, and `NetworkExtension::device_life`
   (`crates/wasmnet-host/tests/faults.rs`);
+- the router's uplink ([design/uplink.md](design/uplink.md), `crates/wasmnet-host/tests/uplink.rs`):
+  the `router-uplink` image with its `uplink.*` keys, its `uplink-*` commands, events and
+  counters, the package `wasmnet:uplink@0.1.0` and its components `uplink` and `uplink-port`,
+  and the host's grant, `HostBuilder::host_sockets` and `HostSockets`;
 - `Network::set_outside_waker`, for an embedder that paces a run and serves a device with real
   input and output on another thread
   ([design/runtime-and-extensions.md](design/runtime-and-extensions.md), "A paced run loop and

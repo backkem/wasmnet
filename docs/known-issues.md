@@ -165,6 +165,12 @@ here so that nobody has to find these the hard way. Each entry names where the c
 
 ## The devices and apps
 
+- **The router's uplink** ([design/uplink.md](design/uplink.md)) carries TCP and names in this
+  revision; UDP is refused (`reason unsupported`) until its next stage. A run that takes real
+  input through it is not a replay of its seed (no recorded mode yet); the frames between the
+  router and the uplink, inside the device, are not captured. No ICMP leaves (an echo out is
+  refused, never faked), nor any other raw protocol: an unprivileged host has no socket for
+  them. A connect waits as long as the host's own connect does. A page does not run it.
 - **`mdns-responder` does not announce a later address change.** Once it is ready it arms no
   timer, so a new DHCP lease is not announced. It also does not answer or defend its name
   while it is still announcing.

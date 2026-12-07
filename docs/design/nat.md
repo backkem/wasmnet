@@ -148,6 +148,9 @@ of new commands; no interface changed).
 
 ## Not covered
 
+A way out of the network to the host's own sockets is the router's uplink, not a mode of the
+translation: [uplink.md](uplink.md).
+
 NAT64 and NAT66, UPnP, PCP and NAT-PMP, application-level gateways (FTP, SIP), translation of
 IPv4 fragments and a NAT that pools several outside addresses. The filter has no deny rules, no
 source-port match and no rate limits.

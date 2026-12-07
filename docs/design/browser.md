@@ -511,6 +511,11 @@ the Rust half natively.
   meant for both backends is a portable extension (above); an import only page code can serve
   (a blob fetched on demand, an HTTP client over `fetch`) is still the embedder's own import
   object, beside the ones `network.ts` serves.
+- **The router's uplink** (`router-uplink`, [uplink.md](uplink.md)) has no browser form: a
+  page has no TCP or UDP sockets of its own, so the binding serves no `wasi:sockets`, and the
+  image's device fails to instantiate on that missing import unless the embedder serves it
+  itself (`NetworkOptions.deviceImports`). HTTP out of a page is a layer 7 matter, for a level
+  of its own.
 - **Sites** (a network split over processes, `docs/design/sites.md`): each site is a network of
   its own driven in lockstep with the others; a page could run one site per Worker and pass the
   site-sync messages between them, but the stepping protocol and the WAN carriers (real

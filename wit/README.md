@@ -11,6 +11,7 @@ by what it exports here.
 | `wasmnet:app` | An app: a WASI 0.3 program that exports `wasi:cli/run` and imports sockets, clocks, config and the log. |
 | `wasmnet:switch` | The switch's world: a stepped device with counters, commands (blocks and delays between its ports change while it runs) and `wasmnet:reconfigure` (its aging time, table size, blocks and delays change in place). |
 | `wasmnet:router` | The router's world: a stepped device with counters and commands (its routes, port forwards, allow rules and tunnels change while it runs). |
+| `wasmnet:uplink` | The router's uplink (`router-uplink`): `port`, the frames the router sends on the uplink's port, between `uplink-port` below the router and `uplink` above it; their worlds. |
 | `wasmnet:control` | Commands into a live device: one export, `commands.invoke(now, command, argument)`, text in and text out. The host and the infra API carry commands without knowing any device. |
 | `wasmnet:wan` | The carrier that moves frames between the sites of a network split over several processes. |
 | `wasmnet:infra` | An operational API for a controller device that manages its siblings (apply, start, stop, remove, control, list, watch, logs). Granted per device, never ambient. |

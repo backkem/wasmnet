@@ -21,6 +21,9 @@ and [the main README](../README.md) shows a network in ten lines.
 7. [design/configuration.md](design/configuration.md): every config key of every device and app.
 8. [design/nat.md](design/nat.md): address translation and the packet filter in the router: why
    they are a mode of the router, RFC 4787 behaviours, connection tracking, ICMP errors.
+9. [design/uplink.md](design/uplink.md): the router's uplink, a way out to the host's sockets at
+   one edge: the `router-uplink` image, transparent TCP and names, the egress rules, the host's
+   grant, and what is refused and why.
 
 For embedders:
 
