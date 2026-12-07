@@ -72,9 +72,9 @@ An app never runs alone: a composition plugs it into a netstack
 A fabric device built from several components by a `compositions/<name>.wac` file whose `package`
 line names it `wasmnet:<name>`, built into `<name>.wasm`.
 
-| Name | Parts |
-|---|---|
-| `router-uplink` | `uplink-port`, `router`, `uplink`: the router with a way out to the host's sockets, for a native host that grants them ([docs/design/uplink.md](../docs/design/uplink.md)) |
+| Name | Parts | What |
+|---|---|---|
+| `router-uplink` | `uplink-port`, `router`, `uplink` | The router with a way out to the host's sockets, for a native host that grants them ([docs/design/uplink.md](../docs/design/uplink.md)). |
 
 ## Nodes
 
