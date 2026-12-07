@@ -15,6 +15,9 @@
 //! | `uplink.dns-ttl` | how long an answer of the host's lookup is kept and the TTL it is given | `30s` |
 //! | `uplink.max-flows` | flows at once, 1..=4096 | `256` |
 //! | `uplink.trace-refused` | `uplink-refused` events: `first` (once per flow), `all` or `none` | `first` |
+//! | `uplink.udp-timeout` | how long a UDP mapping lives without a datagram either way, 1s..=3600s | `30s` |
+//! | `uplink.stun-port` | the UDP port on the uplink's own addresses where it answers STUN Binding requests, or `off` | `3478` |
+//! | `uplink.stun-address` | the address a STUN answer names, at most one per family | the host socket's, else the host's default-route source, else loopback |
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -150,6 +153,12 @@ pub struct Config {
     pub dns_ttl_ns: u64,
     pub max_flows: u32,
     pub trace_refused: Trace,
+    /// How long a UDP mapping lives without a datagram either way.
+    pub udp_timeout_ns: u64,
+    /// The UDP port of the uplink's STUN answer on its own addresses, if any.
+    pub stun_port: Option<u16>,
+    /// The address a STUN answer names, per family (IPv4, IPv6), if the embedder gives one.
+    pub stun_address: (Option<Ipv4Addr>, Option<Ipv6Addr>),
 }
 
 /// The router port `pairs` give the uplink (`port<N>.uplink = component`), if any. More than one,
@@ -300,6 +309,9 @@ impl Config {
                         | "dns-ttl"
                         | "max-flows"
                         | "trace-refused"
+                        | "udp-timeout"
+                        | "stun-port"
+                        | "stun-address"
                 )
             {
                 return Err(ConfigError::Unknown {
@@ -395,6 +407,49 @@ impl Config {
             Some("none") => Trace::None,
             Some(v) => return Err(invalid("uplink.trace-refused", v, "first, all or none")),
         };
+        let udp_timeout_ns = match get("uplink.udp-timeout") {
+            Some(v) => parse_duration(v)
+                .filter(|d| (1_000_000_000..=3_600_000_000_000).contains(d))
+                .ok_or_else(|| invalid("uplink.udp-timeout", v, "a duration from 1s to 3600s"))?,
+            None => 30_000_000_000,
+        };
+        let stun_port = match get("uplink.stun-port") {
+            Some("off") => None,
+            Some(v) => Some(
+                v.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0 && *p != 53)
+                    .ok_or_else(|| invalid("uplink.stun-port", v, "1..=65535 but 53, or `off`"))?,
+            ),
+            None => Some(3478),
+        };
+        let mut stun_address = (None, None);
+        if let Some(v) = get("uplink.stun-address") {
+            for item in list(v) {
+                match item.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(a))
+                        if stun_address.0.is_none()
+                            && !a.is_unspecified()
+                            && !a.is_multicast()
+                            && !a.is_broadcast() =>
+                    {
+                        stun_address.0 = Some(a)
+                    }
+                    Ok(IpAddr::V6(a))
+                        if stun_address.1.is_none() && !a.is_unspecified() && !a.is_multicast() =>
+                    {
+                        stun_address.1 = Some(a)
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "uplink.stun-address",
+                            v,
+                            "unicast addresses, at most one per family",
+                        ));
+                    }
+                }
+            }
+        }
         Ok(Config {
             port,
             mac,
@@ -406,6 +461,9 @@ impl Config {
             dns_ttl_ns,
             max_flows,
             trace_refused,
+            udp_timeout_ns,
+            stun_port,
+            stun_address,
         })
     }
 
@@ -526,6 +584,32 @@ mod tests {
             )
         );
         assert_eq!(c.allow.len(), 2, "a repeated rule is kept once");
+    }
+
+    #[test]
+    fn udp_and_stun_keys() {
+        let base = [("port1.ipv4", "10.255.255.1/30")];
+        let with = |k: &str, v: &str| {
+            let mut p = pairs(&base);
+            p.push((k.to_owned(), v.to_owned()));
+            Config::from_pairs(&p, 1)
+        };
+        let c = with("uplink.stun-address", "127.0.0.1,::1").unwrap();
+        assert_eq!(
+            c.stun_address,
+            (Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(c.stun_port, Some(3478));
+        assert_eq!(c.udp_timeout_ns, 30_000_000_000);
+        assert_eq!(with("uplink.stun-port", "off").unwrap().stun_port, None);
+        assert!(
+            with("uplink.stun-port", "53").is_err(),
+            "the name service's"
+        );
+        assert!(with("uplink.stun-port", "0").is_err());
+        assert!(with("uplink.udp-timeout", "0s").is_err());
+        assert!(with("uplink.stun-address", "10.0.0.1,10.0.0.2").is_err());
+        assert!(with("uplink.stun-address", "0.0.0.0").is_err());
     }
 
     #[test]

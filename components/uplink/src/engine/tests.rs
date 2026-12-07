@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::config::Config;
+use crate::engine::udp::UdpStep;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr};
 use wasmnet_wire::dns::{Message, RData, rcode, rtype};
@@ -511,4 +512,172 @@ fn an_ipv6_address_that_stands_for_an_ipv4_one_never_goes_out() {
     n.client("[2001:db8::7]:443", 40031);
     n.settle(1);
     assert_eq!(n.up.take_requests().len(), 1);
+}
+
+/// A UDP datagram frame from the router's side to the uplink.
+fn udp_frame(src: &str, dst: &str, payload: &[u8]) -> Vec<u8> {
+    let p = packet::udp(sa(src), sa(dst), payload).unwrap();
+    packet::ether([2, 0x75, 0x70, 0, 0, 1], [2, 0x52, 0, 0, 0, 1], &p)
+}
+
+/// Every UDP datagram the uplink sends the router's side now: (source, destination, payload).
+fn datagrams(n: &mut Net) -> Vec<(SocketAddr, SocketAddr, Vec<u8>)> {
+    n.up.poll(n.now)
+        .iter()
+        .filter_map(|f| match packet::classify(f) {
+            Frame::Ip(packet::Ip {
+                src,
+                dst,
+                transport:
+                    Transport::Udp {
+                        sport,
+                        dport,
+                        payload: (a, b),
+                    },
+            }) => Some((
+                SocketAddr::new(src, sport),
+                SocketAddr::new(dst, dport),
+                packet::ip_packet(f)[a..b].to_vec(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn one_inside_socket_leaves_from_one_host_socket() {
+    let mut n = Net::new(&[("uplink.allow", "udp")]);
+    n.up.receive(
+        0,
+        udp_frame("10.255.255.1:5000", "203.0.113.1:3478", b"one"),
+    );
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "198.51.100.2:9", b"two"));
+    n.up.receive(
+        0,
+        udp_frame("10.255.255.1:5001", "198.51.100.2:9", b"three"),
+    );
+    assert_eq!(
+        n.up.take_requests(),
+        vec![
+            Request::Udp {
+                flow: 1,
+                ipv6: false
+            },
+            Request::Udp {
+                flow: 2,
+                ipv6: false
+            }
+        ],
+        "endpoint-independent mapping: one socket per inside endpoint"
+    );
+    n.up.udp_bound(1, Ok(sa("0.0.0.0:40001")));
+    assert_eq!(
+        n.up.udp_next(1),
+        UdpStep::Send(sa("203.0.113.1:3478"), b"one".to_vec())
+    );
+    assert_eq!(
+        n.up.udp_next(1),
+        UdpStep::Send(sa("198.51.100.2:9"), b"two".to_vec())
+    );
+    assert_eq!(n.up.udp_next(1), UdpStep::Pending);
+    let opened = n.events("uplink-flow-opened");
+    assert_eq!(opened[0].get("proto"), Some("udp"));
+    assert_eq!(opened[0].get("host"), Some("0.0.0.0:40001"));
+    // Endpoint-independent filtering: an answer from anyone reaches the inside, from its source.
+    n.up.udp_in(0, 1, sa("192.0.2.77:1234"), b"hi");
+    assert_eq!(
+        datagrams(&mut n),
+        vec![(
+            sa("192.0.2.77:1234"),
+            sa("10.255.255.1:5000"),
+            b"hi".to_vec()
+        )]
+    );
+    assert!(
+        n.up.command("uplink-flows", "")
+            .unwrap()
+            .unwrap()
+            .contains("udp 10.255.255.1:5000 -> 203.0.113.1:3478 host 0.0.0.0:40001 out 6 in 2")
+    );
+}
+
+#[test]
+fn udp_obeys_the_rules_and_the_timeout() {
+    let mut n = Net::new(&[
+        ("uplink.allow", "udp to 203.0.113.0/24"),
+        ("uplink.udp-timeout", "5s"),
+        ("uplink.host-loopback", "198.18.0.1"),
+    ]);
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "198.51.100.2:9", b"no"));
+    assert!(n.up.take_requests().is_empty());
+    assert_eq!(n.events("uplink-refused")[0].get("reason"), Some("no-rule"));
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "203.0.113.1:7", b"yes"));
+    assert_eq!(n.up.take_requests().len(), 1);
+    n.up.udp_bound(1, Ok(sa("0.0.0.0:40001")));
+    // The host's loopback comes back as the inside's alias for it.
+    n.up.udp_in(1_000_000, 1, sa("127.0.0.1:7"), b"lo");
+    let d = datagrams(&mut n);
+    assert_eq!(d[0].0, sa("198.18.0.1:7"));
+    // Too big for the port: dropped.
+    n.up.udp_in(1_000_000, 1, sa("203.0.113.1:7"), &[0u8; 1500]);
+    assert!(datagrams(&mut n).is_empty());
+    assert_eq!(n.up.next_wakeup(1_000_000), Some(5_000_000_000 + 1_000_000));
+    n.up.poll(6_000_000_000);
+    assert_eq!(n.up.udp_next(1), UdpStep::Closed);
+    assert!(!n.up.udp_alive(1));
+    let closed = n.events("uplink-flow-closed");
+    assert_eq!(closed[0].get("reason"), Some("idle"));
+    assert_eq!(n.up.flow_count(), 0);
+}
+
+#[test]
+fn stun_is_answered_with_the_host_sockets_address() {
+    let req = crate::stun::binding_request_bytes([5; 12]);
+    // Configured: the embedder's address and the socket's port.
+    let mut n = Net::new(&[
+        ("uplink.allow", "udp"),
+        ("uplink.stun-address", "127.0.0.1"),
+    ]);
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "10.255.255.2:3478", &req));
+    assert!(datagrams(&mut n).is_empty(), "waits for the socket");
+    assert_eq!(n.up.take_requests().len(), 1);
+    n.up.udp_bound(1, Ok(sa("0.0.0.0:40001")));
+    let d = datagrams(&mut n);
+    assert_eq!(d[0].0, sa("10.255.255.2:3478"));
+    assert_eq!(
+        crate::stun::mapped_address(&d[0].2),
+        Some(sa("127.0.0.1:40001"))
+    );
+    // Not configured: the host's default-route source, probed once.
+    let mut n = Net::new(&[("uplink.allow", "udp")]);
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "10.255.255.2:3478", &req));
+    n.up.take_requests();
+    n.up.udp_bound(1, Ok(sa("0.0.0.0:40001")));
+    let probe = n.up.take_requests();
+    assert!(matches!(probe[..], [Request::Probe { ipv6: false, .. }]));
+    n.up.receive(0, udp_frame("10.255.255.1:5001", "10.255.255.2:3478", &req));
+    n.up.take_requests();
+    n.up.udp_bound(2, Ok(sa("0.0.0.0:40002")));
+    assert!(n.up.take_requests().is_empty(), "probed once");
+    n.up.probed(false, Some("192.168.1.5".parse().unwrap()));
+    let mapped: Vec<_> = datagrams(&mut n)
+        .iter()
+        .filter_map(|d| crate::stun::mapped_address(&d.2))
+        .collect();
+    assert_eq!(mapped, [sa("192.168.1.5:40001"), sa("192.168.1.5:40002")]);
+    // The probe learned nothing: loopback.
+    let mut n = Net::new(&[("uplink.allow", "udp")]);
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "10.255.255.2:3478", &req));
+    n.up.udp_bound(1, Ok(sa("0.0.0.0:40001")));
+    n.up.probed(false, None);
+    let d = datagrams(&mut n);
+    assert_eq!(
+        crate::stun::mapped_address(&d[0].2),
+        Some(sa("127.0.0.1:40001"))
+    );
+    // A source that may send no UDP is refused.
+    let mut n = Net::new(&[("uplink.allow", "tcp")]);
+    n.up.receive(0, udp_frame("10.255.255.1:5000", "10.255.255.2:3478", &req));
+    assert!(n.up.take_requests().is_empty());
+    assert_eq!(n.events("uplink-refused")[0].get("reason"), Some("no-rule"));
 }

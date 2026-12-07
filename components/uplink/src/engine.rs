@@ -20,9 +20,10 @@
 //! **The pre-filter** passes smoltcp only what is the uplink's: ARP and neighbor discovery for
 //! its own addresses (`any_ip` would claim every address), anything to its own addresses (an
 //! echo is answered, a closed port refused), and TCP of known or new flows. UDP never reaches
-//! smoltcp: queries to its port 53 are the name service's, the rest is refused for now. An ICMP
-//! echo to any other address is refused (no ICMP leaves an unprivileged host), and so is every
-//! other protocol.
+//! smoltcp: queries to its port 53 are the name service's, Binding requests to its STUN port
+//! the STUN answer's, the rest go out on host sockets (`engine/udp.rs`: one per inside
+//! endpoint). An ICMP echo to any other address is refused (no ICMP leaves an unprivileged
+//! host), and so is every other protocol.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -51,6 +52,12 @@ pub enum Request {
     Connect { flow: u64, to: SocketAddr },
     /// Look up `name` with the host's resolver.
     Lookup { name: String },
+    /// Open a host UDP socket of the family (`ipv6`) for mapping `flow`, bound to the wildcard
+    /// and an ephemeral port.
+    Udp { flow: u64, ipv6: bool },
+    /// Learn the host's default-route source address of the family without sending anything:
+    /// a UDP socket connected to `to`, its local address read.
+    Probe { ipv6: bool, to: SocketAddr },
 }
 
 /// How a host connect failed.
@@ -114,6 +121,10 @@ pub struct Counters {
     pub lookups: u64,
     pub dropped: u64,
     pub malformed: u64,
+    pub udp_flows: u64,
+    pub datagrams_out: u64,
+    pub datagrams_in: u64,
+    pub stun_answers: u64,
 }
 
 /// smoltcp's device: frames from the router in, frames for the router out.
@@ -220,6 +231,11 @@ pub struct Uplink {
     traced: BTreeSet<(&'static str, IpAddr, SocketAddr)>,
     dns: Dns,
     counters: Counters,
+    /// UDP mappings, by id (from the flows' ids), and by inside endpoint.
+    udp: BTreeMap<u64, udp::Mapping>,
+    udp_by_inside: BTreeMap<SocketAddr, u64>,
+    /// The host's default-route source per family (IPv4, IPv6), for STUN answers.
+    probed: (udp::Probe, udp::Probe),
 }
 
 impl Uplink {
@@ -269,6 +285,9 @@ impl Uplink {
             traced: BTreeSet::new(),
             dns: Dns::default(),
             counters: Counters::default(),
+            udp: BTreeMap::new(),
+            udp_by_inside: BTreeMap::new(),
+            probed: (udp::Probe::NotAsked, udp::Probe::NotAsked),
         }
     }
 
@@ -430,6 +449,19 @@ impl Uplink {
                     Step::Drop => self.counters.dropped += 1,
                 }
             }
+            // STUN Binding requests to the uplink's own address: the host socket's address.
+            Transport::Udp {
+                sport,
+                dport,
+                payload: (a, b),
+            } if own && Some(dport) == self.config.stun_port => {
+                let bytes = packet::ip_packet(&frame)
+                    .get(a..b)
+                    .unwrap_or_default()
+                    .to_vec();
+                let server = SocketAddr::new(ip.dst, dport);
+                self.stun(now, &frame, SocketAddr::new(ip.src, sport), server, &bytes);
+            }
             // Anything else to the uplink's own addresses is smoltcp's: an echo is answered, a
             // closed port refused.
             _ if own => self.phy.rx.push_back(frame),
@@ -477,10 +509,20 @@ impl Uplink {
                     None => self.phy.rx.push_back(frame),
                 }
             }
-            Transport::Udp { dport, .. } => {
-                // Not carried yet: refused honestly.
-                self.refuse("udp", ip.src, SocketAddr::new(ip.dst, dport), "unsupported");
-                self.unreachable(&frame, ip.src, Unreachable::Prohibited);
+            Transport::Udp {
+                sport,
+                dport,
+                payload: (a, b),
+            } => {
+                let bytes = packet::ip_packet(&frame)
+                    .get(a..b)
+                    .unwrap_or_default()
+                    .to_vec();
+                let (src, dst) = (
+                    SocketAddr::new(ip.src, sport),
+                    SocketAddr::new(ip.dst, dport),
+                );
+                self.udp_out(now, &frame, src, dst, bytes);
             }
             Transport::Icmp { ty, .. } => {
                 // An echo request (ICMP 8, ICMPv6 128) cannot leave an unprivileged host.
@@ -509,7 +551,7 @@ impl Uplink {
             self.unreachable(&frame, src.ip(), Unreachable::Prohibited);
             return;
         }
-        if self.flows.len() >= self.config.max_flows as usize {
+        if self.flow_count() >= self.config.max_flows as usize {
             self.refuse("tcp", src.ip(), dst, "table-full");
             self.unreachable(&frame, src.ip(), Unreachable::Prohibited);
             return;
@@ -768,6 +810,7 @@ impl Uplink {
             }
             self.forget(id);
         }
+        self.expire_udp(now);
         let out = std::mem::take(&mut self.phy.tx);
         self.counters.tx_frames += out.len() as u64;
         out
@@ -778,9 +821,11 @@ impl Uplink {
         if !self.phy.rx.is_empty() || !self.phy.tx.is_empty() {
             return Some(now);
         }
-        self.iface
+        let smol = self
+            .iface
             .poll_at(instant(now), &self.sockets)
-            .map(|t| nanos(t).max(now))
+            .map(|t| nanos(t).max(now));
+        [smol, self.udp_expiry()].into_iter().flatten().min()
     }
 
     /// The events since the last call.
@@ -788,9 +833,9 @@ impl Uplink {
         std::mem::take(&mut self.events)
     }
 
-    /// Flows at once (opening or open).
+    /// Flows at once: TCP flows (opening or open) and UDP mappings.
     pub fn flow_count(&self) -> usize {
-        self.flows.len()
+        self.flows.len() + self.udp.len()
     }
 
     /// The counters, after the router's: `uplink-*`.
@@ -801,7 +846,7 @@ impl Uplink {
             ("uplink-rx-frames", c.rx_frames),
             ("uplink-tx-frames", c.tx_frames),
             ("uplink-tcp-flows", c.tcp_flows),
-            ("uplink-flows", self.flows.len() as u64),
+            ("uplink-flows", self.flow_count() as u64),
             ("uplink-refused", c.refused),
             ("uplink-bytes-out", c.bytes_out),
             ("uplink-bytes-in", c.bytes_in),
@@ -812,6 +857,10 @@ impl Uplink {
             ("uplink-dropped", c.dropped),
             ("uplink-malformed", c.malformed),
             ("uplink-rules", self.rules.len() as u64),
+            ("uplink-udp-flows", c.udp_flows),
+            ("uplink-datagrams-out", c.datagrams_out),
+            ("uplink-datagrams-in", c.datagrams_in),
+            ("uplink-stun-answers", c.stun_answers),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
@@ -866,12 +915,16 @@ impl Uplink {
                         f.src, f.dst, f.host, state, f.bytes_out, f.bytes_in
                     )
                 })
+                .chain(self.udp.values().map(udp::Mapping::line))
                 .collect::<Vec<_>>()
                 .join("\n")),
             _ => return None,
         })
     }
 }
+
+mod udp;
+pub use udp::UdpStep;
 
 #[cfg(test)]
 mod tests;

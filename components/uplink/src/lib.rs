@@ -12,6 +12,7 @@
 //! * [`rules`]: who may go out. Empty by default: nothing does.
 //! * [`packet`]: the frames from the router, classified, and the packets it writes itself.
 //! * [`dns`]: names answered with the host's lookup.
+//! * [`stun`]: the STUN Binding answer the uplink gives on its own addresses.
 //! * [`engine`]: smoltcp in a transparent mode, the pre-filter, the flow table, the events and
 //!   counters.
 //!
@@ -28,6 +29,7 @@ pub mod dns;
 pub mod engine;
 pub mod packet;
 pub mod rules;
+pub mod stun;
 
 pub use config::{Config, ConfigError};
 pub use engine::Uplink;

@@ -114,6 +114,15 @@ pub fn allowed(rules: &[Rule], ask: Ask) -> bool {
     rules.iter().any(|r| r.matches(ask))
 }
 
+/// Whether `src` may send UDP anywhere at all: a rule for `udp` or `any` whose `from` holds it,
+/// whatever its destination. The uplink's STUN answer (which sends nothing out but opens a host
+/// socket for `src`) asks this.
+pub fn may_send_udp(rules: &[Rule], src: IpAddr) -> bool {
+    rules.iter().any(|r| {
+        matches!(r.proto, Proto::Udp | Proto::Any) && r.from.is_none_or(|p| p.contains(src))
+    })
+}
+
 /// Parses one rule. The error says what was expected.
 pub fn parse_rule(text: &str) -> Result<Rule, String> {
     let mut words = text.split_whitespace();

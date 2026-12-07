@@ -34,6 +34,7 @@ use wasip3::clocks::monotonic_clock;
 use wasip3::sockets::ip_name_lookup;
 use wasip3::sockets::types::{
     ErrorCode, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket,
+    UdpSocket,
 };
 use wasip3::wit_stream;
 use wit_bindgen::{StreamResult, spawn_local};
@@ -41,7 +42,7 @@ use wit_bindgen::{StreamResult, spawn_local};
 use crate::Uplink;
 use crate::config::{self, Config};
 use crate::dns::Lookup;
-use crate::engine::{ConnectError, InsideStep, Request};
+use crate::engine::{ConnectError, InsideStep, Request, UdpStep};
 
 wit_bindgen::generate!({
     world: "wasmnet:uplink/uplink",
@@ -209,6 +210,8 @@ async fn driver() {
                 jobs.push(match r {
                     Request::Connect { flow, to } => Box::pin(flow_job(flow, to)),
                     Request::Lookup { name } => Box::pin(lookup_job(name)),
+                    Request::Udp { flow, ipv6 } => Box::pin(udp_job(flow, ipv6)),
+                    Request::Probe { ipv6, to } => Box::pin(probe_job(ipv6, to)),
                 });
             }
             flush_events();
@@ -412,6 +415,109 @@ async fn host_to_inside(flow: u64, socket: &TcpSocket) {
             Either::Check(()) => return,
         }
     }
+}
+
+/// The address a host socket reported, as a std address.
+fn std_addr(a: IpSocketAddress) -> SocketAddr {
+    match a {
+        IpSocketAddress::Ipv4(v4) => {
+            let (a, b, c, d) = v4.address;
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), v4.port)
+        }
+        IpSocketAddress::Ipv6(v6) => {
+            let (a, b, c, d, e, f, g, h) = v6.address;
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(a, b, c, d, e, f, g, h)), v6.port)
+        }
+    }
+}
+
+fn family(ipv6: bool) -> IpAddressFamily {
+    if ipv6 {
+        IpAddressFamily::Ipv6
+    } else {
+        IpAddressFamily::Ipv4
+    }
+}
+
+/// The wildcard address of a family, port 0.
+fn wildcard(ipv6: bool) -> SocketAddr {
+    if ipv6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    }
+}
+
+/// One UDP mapping's host socket: bound to the wildcard, then sending what the inside sent and
+/// handing in what arrives, until the mapping is gone.
+async fn udp_job(flow: u64, ipv6: bool) {
+    let bound = UdpSocket::create(family(ipv6)).and_then(|s| {
+        s.bind(wit_addr(wildcard(ipv6)))?;
+        let local = s.get_local_address()?;
+        Ok((s, std_addr(local)))
+    });
+    let socket = match bound {
+        Ok((s, local)) => {
+            with_up(|u| u.udp_bound(flow, Ok(local)));
+            progress();
+            s
+        }
+        Err(e) => {
+            with_up(|u| u.udp_bound(flow, Err(connect_error(&e))));
+            progress();
+            return;
+        }
+    };
+    both(udp_send(flow, &socket), udp_receive(flow, &socket)).await;
+    drop(socket);
+    progress();
+}
+
+/// The inside's datagrams → the host.
+async fn udp_send(flow: u64, socket: &UdpSocket) {
+    loop {
+        let step = state(|| match with_up(|u| u.udp_next(flow)) {
+            Some(UdpStep::Pending) => None,
+            Some(step) => Some(step),
+            None => Some(UdpStep::Closed),
+        })
+        .await;
+        let UdpStep::Send(to, data) = step else {
+            return;
+        };
+        // A datagram the host refuses (the grant, no route) is lost, as on a wire.
+        let _ = socket.send(data, Some(wit_addr(to))).await;
+        progress();
+    }
+}
+
+/// The host's datagrams → the inside, until the mapping is gone.
+async fn udp_receive(flow: u64, socket: &UdpSocket) {
+    loop {
+        let gone = || (!with_up(|u| u.udp_alive(flow)).unwrap_or(false)).then_some(());
+        match unless(socket.receive(), gone).await {
+            Either::Op(Ok((data, from))) => {
+                with_up(|u| u.udp_in(now(), flow, std_addr(from), &data));
+                progress();
+            }
+            // An ICMP error the host reports on the socket: nothing to hand in.
+            Either::Op(Err(_)) => {}
+            Either::Check(()) => return,
+        }
+    }
+}
+
+/// The host's default-route source address of a family, learned without sending anything: a
+/// UDP socket connected to `to`, its local address read. The grant must allow `to`; a refusal
+/// is an answer too (nothing learned).
+async fn probe_job(ipv6: bool, to: SocketAddr) {
+    let learned = UdpSocket::create(family(ipv6)).and_then(|s| {
+        s.connect(wit_addr(to))?;
+        s.get_local_address()
+    });
+    let addr = learned.ok().map(|a| std_addr(a).ip());
+    with_up(|u| u.probed(ipv6, addr));
+    progress();
 }
 
 /// One host lookup of `name`.
