@@ -410,3 +410,227 @@ fn names_come_from_the_hosts_lookup() {
         transcript(&journal)
     );
 }
+
+/// A loopback UDP echo on its own thread: it sends every datagram back to its sender and keeps
+/// each sender's address.
+struct Echo {
+    addr: SocketAddr,
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Echo {
+    fn start() -> Echo {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("timeout");
+        let addr = socket.local_addr().expect("address");
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopping) = (peers.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stopping.load(Ordering::SeqCst) {
+                if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                    seen.lock().unwrap().push(from);
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+            }
+        });
+        Echo {
+            addr,
+            peers,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn peers(&self) -> Vec<SocketAddr> {
+        self.peers.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn udp_reaches_a_loopback_echo_and_back() {
+    let echo = Echo::start();
+    let port = echo.addr.port().to_string();
+    let host = host();
+    let b = built();
+    let mut network = Network::new(&host, 1);
+    let client = network
+        .device_with_config(
+            "client",
+            &host.load(b.path("node-udp-echo-client")).expect("load"),
+            config(&[
+                ("ipv4", "10.0.0.10/24"),
+                ("ipv4-gateway", "10.0.0.1"),
+                ("app.udp-echo-client.target", INSIDE),
+                ("app.udp-echo-client.port", &port),
+                ("app.udp-echo-client.count", "3"),
+                ("app.udp-echo-client.interval", "50ms"),
+                ("app.udp-echo-client.timeout", "2s"),
+            ]),
+        )
+        .expect("client");
+    let mut options = DeviceOptions::default();
+    options.ext.set(loopback_grant());
+    let rule = format!("udp to {INSIDE}/32 dport {port}");
+    let r0 = network
+        .device_with_options(
+            "r0",
+            &host.load(b.path("router-uplink")).expect("load"),
+            r0_config(&rule).into_iter().collect(),
+            options,
+        )
+        .expect("r0");
+    network
+        .link(client.port(0), r0.port(0))
+        .expect("link")
+        .latency(100_000);
+    assert!(
+        run_paced(&mut network, app_exited, Duration::from_secs(20)),
+        "the client did not finish\n{}",
+        transcript(&network.journal())
+    );
+    let journal = network.journal();
+    let log = transcript(&journal);
+    let exit = events(&journal, "client", "app-exit");
+    assert_eq!(field(&exit[0], "status"), "ok", "{log}");
+    let peers = echo.peers();
+    assert_eq!(peers.len(), 3, "{log}");
+    assert!(
+        peers.iter().all(|p| *p == peers[0]),
+        "one inside socket, one host socket: {peers:?}"
+    );
+    let opened = events(&journal, "r0", "uplink-flow-opened");
+    assert_eq!(field(&opened[0], "proto"), "udp", "{log}");
+}
+
+const CLIENT_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x10];
+/// The router's port 0 MAC: its default base, plus 0.
+const R0_MAC: [u8; 6] = [2, 0x52, 0, 0, 0, 0];
+
+/// A UDP datagram from the client's address and port 40000 to `dst`, as a frame on its cable.
+fn from_client(dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let IpAddr::V4(d) = dst.ip() else {
+        panic!("IPv4 only")
+    };
+    let mut frame = Vec::new();
+    etherparse::PacketBuilder::ethernet2(CLIENT_MAC, R0_MAC)
+        .ipv4([10, 0, 0, 10], d.octets(), 64)
+        .udp(40000, dst.port())
+        .write(&mut frame, payload)
+        .expect("frame");
+    frame
+}
+
+/// A STUN Binding request (RFC 8489) with transaction id `tid`.
+fn binding_request(tid: [u8; 12]) -> Vec<u8> {
+    let mut m = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+    m.extend_from_slice(&tid);
+    m
+}
+
+/// The IPv4 XOR-MAPPED-ADDRESS of a Binding success response.
+fn mapped(msg: &[u8]) -> Option<SocketAddr> {
+    if msg.get(..2)? != [1, 1] || msg.get(20..22)? != [0, 0x20] || *msg.get(25)? != 1 {
+        return None;
+    }
+    let port = u16::from_be_bytes([msg[26], msg[27]]) ^ 0x2112;
+    let x: [u8; 4] = msg.get(28..32)?.try_into().ok()?;
+    let a = u32::from_be_bytes(x) ^ 0x2112_a442;
+    Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(a)), port))
+}
+
+#[test]
+fn stun_answers_with_the_host_socket_two_destinations_share() {
+    let (one, two) = (Echo::start(), Echo::start());
+    let host = host();
+    let b = built();
+    let mut network = Network::new(&host, 1);
+    let client = network
+        .device_with_config(
+            "client",
+            &host.load(b.path("node-udp-echo-server")).expect("load"),
+            config(&[
+                ("mac", "02:00:00:00:00:10"),
+                ("ipv4", "10.0.0.10/24"),
+                ("ipv4-gateway", "10.0.0.1"),
+            ]),
+        )
+        .expect("client");
+    let mut options = DeviceOptions::default();
+    options.ext.set(loopback_grant());
+    let mut r0_cfg = r0_config("udp");
+    r0_cfg.push(("uplink.stun-address".to_owned(), "127.0.0.1".to_owned()));
+    let r0 = network
+        .device_with_options(
+            "r0",
+            &host.load(b.path("router-uplink")).expect("load"),
+            r0_cfg.into_iter().collect(),
+            options,
+        )
+        .expect("r0");
+    network
+        .link(client.port(0), r0.port(0))
+        .expect("link")
+        .latency(100_000);
+    // From one inside socket (10.0.0.10:40000): a Binding request to the uplink, then a
+    // datagram to each echo.
+    let tid = [9u8; 12];
+    let stun_server: SocketAddr = "10.255.255.2:3478".parse().unwrap();
+    let to = |e: &Echo| SocketAddr::new(INSIDE.parse().unwrap(), e.addr.port());
+    for (at, frame) in [
+        (1_000_000, from_client(stun_server, &binding_request(tid))),
+        (2_000_000, from_client(to(&one), b"to one")),
+        (3_000_000, from_client(to(&two), b"to two")),
+    ] {
+        network
+            .add_op(
+                wasmnet_host::sim::Op::inject(client.port(0), frame),
+                wasmnet_host::sim::Placement::StartOf(at),
+            )
+            .expect("inject");
+    }
+    let answered = |n: &Network| {
+        support::datagrams_from(&n.frames(), r0.port(0))
+            .iter()
+            .filter(|d| d.dst_port == 40000)
+            .count()
+            >= 3
+    };
+    assert!(
+        run_paced(&mut network, answered, Duration::from_secs(20)),
+        "no answers\n{}",
+        transcript(&network.journal())
+    );
+    let back: Vec<_> = support::datagrams_from(&network.frames(), r0.port(0))
+        .into_iter()
+        .filter(|d| d.dst_port == 40000)
+        .collect();
+    let stun = back
+        .iter()
+        .find_map(|d| mapped(&d.payload))
+        .expect("a Binding response");
+    assert_eq!(
+        stun.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "uplink.stun-address"
+    );
+    assert!(back.iter().any(|d| d.payload == b"to one"));
+    assert!(back.iter().any(|d| d.payload == b"to two"));
+    // Endpoint-independent mapping: both echoes saw the one host socket the answer named.
+    assert_eq!(one.peers(), [stun], "{:?}", two.peers());
+    assert_eq!(two.peers(), [stun]);
+}
