@@ -238,6 +238,11 @@ here so that nobody has to find these the hard way. Each entry names where the c
   same bytes in any checkout on both, and CI's `platforms` job fails when a Linux and a
   Windows build differ; a macOS build has not been compared
   ([design/artifacts.md](design/artifacts.md#reproducible-bytes)).
+- **`clock-probe.wasm` is not reproducible across workspaces.** The test fixture is a binary,
+  and its core module's name carries cargo's file-name hash (`clock_probe-<hash>.wasm`), which
+  changes with the workspace's members and lockfile and with the target directory, though not
+  one instruction does. It is not a published artifact; the libraries that are carry no such
+  name.
 - **No set of artifacts is published yet.** The workflow that would push each commit's set to
   the container registry is a proposal
   ([design/artifacts-workflow.yml.example](design/artifacts-workflow.yml.example)); until it

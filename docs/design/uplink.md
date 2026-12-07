@@ -225,8 +225,8 @@ out of a page is a layer 7 matter, for a level of its own.
 
 ## Sizes
 
-Built by `cargo xtask build` at this revision: `uplink.wasm` 571,978 bytes, `uplink-port.wasm`
-90,282 bytes, `router-uplink.wasm` 1,458,679 bytes (the router's 757,651 included).
+Built by `cargo xtask build` at this revision: `uplink.wasm` 605,281 bytes, `uplink-port.wasm`
+90,282 bytes, `router-uplink.wasm` 1,458,841 bytes (the router's 757,651 included).
 
 ## Next
 
