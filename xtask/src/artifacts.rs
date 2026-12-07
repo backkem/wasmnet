@@ -302,7 +302,7 @@ fn write(root: &Path, out: &Path) -> Result<Manifest> {
         let stem = name.trim_end_matches(".wasm");
         let parts = node_parts.iter().find(|(n, _)| n == stem).map(|(_, p)| p);
         let kind = match (parts, crates.iter().find(|c| c.name == stem)) {
-            (Some(_), _) => Kind::Node,
+            (Some(_), _) if stem.starts_with("node-") => Kind::Node,
             (None, Some(c)) if c.app => Kind::App,
             _ => Kind::Component,
         };

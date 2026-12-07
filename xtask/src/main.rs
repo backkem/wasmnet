@@ -3,11 +3,12 @@
 //! ```text
 //! cargo xtask build [--only NAME[,NAME...]] [--out-dir DIR]
 //!                          build every component under components/ (and components/apps/)
-//!                          for wasm32-wasip2 (release), compose every compositions/<node>.wac
-//!                          into node-<node>.wasm with wac, and `wasm-tools validate` all of
-//!                          them. --only builds the named components and nodes (a node's
-//!                          parts with it); --out-dir also copies what was asked for into DIR,
-//!                          as <name>.wasm
+//!                          for wasm32-wasip2 (release), compose every compositions/<stem>.wac
+//!                          into the <name>.wasm its `package` line names (node-<stem> for a
+//!                          node, <stem> for a composed device) with wac, and
+//!                          `wasm-tools validate` all of them. --only builds the named
+//!                          components and compositions (a composition's parts with it);
+//!                          --out-dir also copies what was asked for into DIR, as <name>.wasm
 //! cargo xtask build --list every component and node by name, without building
 //! cargo xtask test-guest   run every component's own tests (and wasmnet-wire's) as
 //!                          wasm32-wasip2 binaries inside wasmtime
@@ -90,9 +91,11 @@ impl Crate {
     }
 }
 
-/// A composed node: `compositions/<stem>.wac`, built into `node-<stem>.wasm`.
+/// A composition: `compositions/<stem>.wac`, built into `<name>.wasm`, where its `package` line
+/// gives the name: `node-<stem>` for a node (a netstack and its apps), `<stem>` for a composed
+/// fabric device that is not a node (`router-uplink`).
 pub(crate) struct Node {
-    /// `node-<stem>`.
+    /// `node-<stem>` or `<stem>`.
     name: String,
     wac: PathBuf,
     /// The components it instantiates, as the composition names them ([`Crate::reference`]).
@@ -182,7 +185,30 @@ fn wac_parts(text: &str) -> Vec<String> {
     parts
 }
 
-/// Every composed node: `compositions/<stem>.wac`, sorted.
+/// The artifact name a composition's `package wasmnet:<name>;` line gives it: `node-<stem>` (a
+/// node) or `<stem>` (a composed device). Any other name is an error, so a file's name and its
+/// artifact's never drift apart.
+fn composed_name(stem: &str, text: &str) -> std::result::Result<String, String> {
+    let package = text
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or_default().trim())
+        .find_map(|l| l.strip_prefix("package "))
+        .ok_or("no `package` line")?;
+    let name = package
+        .trim_end_matches(';')
+        .trim()
+        .strip_prefix("wasmnet:")
+        .ok_or("the package is not `wasmnet:<name>`")?;
+    if name == format!("node-{stem}") || name == stem {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "package `wasmnet:{name}`: expected `wasmnet:node-{stem}` or `wasmnet:{stem}`"
+        ))
+    }
+}
+
+/// Every composition: `compositions/<stem>.wac`, sorted.
 pub(crate) fn nodes(root: &Path) -> Result<Vec<Node>> {
     let mut wacs: Vec<PathBuf> = fs::read_dir(root.join("compositions"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -192,9 +218,11 @@ pub(crate) fn nodes(root: &Path) -> Result<Vec<Node>> {
     wacs.into_iter()
         .map(|wac| {
             let stem = wac.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let text = fs::read_to_string(&wac)?;
+            let name = composed_name(stem, &text).map_err(|e| format!("{}: {e}", wac.display()))?;
             Ok(Node {
-                name: format!("node-{stem}"),
-                parts: wac_parts(&fs::read_to_string(&wac)?),
+                name,
+                parts: wac_parts(&text),
                 wac,
             })
         })
@@ -315,7 +343,12 @@ fn list(crates: &[Crate], nodes: &[Node]) {
         println!("{:<22} {kind:<10} {}", c.name, c.package);
     }
     for n in nodes {
-        println!("{:<22} {:<10} {}", n.name, "node", n.parts.join(" + "));
+        let kind = if n.name.starts_with("node-") {
+            "node"
+        } else {
+            "device"
+        };
+        println!("{:<22} {kind:<10} {}", n.name, n.parts.join(" + "));
     }
 }
 
@@ -685,6 +718,21 @@ mod tests {
 
     fn strings(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_composition_is_named_by_its_package() {
+        let node =
+            "// a node\npackage wasmnet:node-ping;\nlet net = new wasmnet:netstack { ... };\n";
+        assert_eq!(composed_name("ping", node).as_deref(), Ok("node-ping"));
+        let device = "package wasmnet:router-uplink; // a device\n";
+        assert_eq!(
+            composed_name("router-uplink", device).as_deref(),
+            Ok("router-uplink")
+        );
+        assert!(composed_name("ping", "package wasmnet:node-pong;").is_err());
+        assert!(composed_name("ping", "package app:ping;").is_err());
+        assert!(composed_name("ping", "// package wasmnet:node-ping;").is_err());
     }
 
     #[test]

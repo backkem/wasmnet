@@ -1,0 +1,32 @@
+// router-uplink = uplink-port + the router + uplink: the router with a way out to the host's
+// sockets (docs/design/uplink.md). Not a node: a fabric device, composed.
+//
+// The router is the plain `router` component. `uplink-port` serves its `wasmnet:link/wire` and
+// `wasi:config/store`: frames on the uplink's port (`port<N>.uplink = component`) are kept for
+// the uplink, every other frame goes to the host's wire; the router never sees the uplink's
+// keys. `uplink` calls the router's device, counters and commands in the host's place and
+// exports the image's. Every other import (the host's wire, log and config, `wasmnet:link/types`,
+// p3 clocks and random, and `wasi:sockets@0.3.0`, which only a host that grants them serves) is
+// forwarded to the host with `...`.
+package wasmnet:router-uplink;
+
+let port = new wasmnet:uplink-port { ... };
+
+let router = new wasmnet:router {
+    "wasmnet:link/wire@0.1.0": port["wasmnet:link/wire@0.1.0"],
+    "wasi:config/store@0.2.0-rc.1": port["wasi:config/store@0.2.0-rc.1"],
+    ...
+};
+
+let uplink = new wasmnet:uplink {
+    "wasmnet:link/device@0.1.0": router["wasmnet:link/device@0.1.0"],
+    "wasmnet:link/counters@0.1.0": router["wasmnet:link/counters@0.1.0"],
+    "wasmnet:control/commands@0.1.0": router["wasmnet:control/commands@0.1.0"],
+    "wasmnet:uplink/port@0.1.0": port["wasmnet:uplink/port@0.1.0"],
+    ...
+};
+
+export uplink["wasmnet:link/device@0.1.0"];
+export uplink["wasmnet:link/lifecycle@0.1.0"];
+export uplink["wasmnet:link/counters@0.1.0"];
+export uplink["wasmnet:control/commands@0.1.0"];
