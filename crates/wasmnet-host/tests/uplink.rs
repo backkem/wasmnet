@@ -21,12 +21,11 @@ mod support;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Wake, Waker};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use support::{built, config, events, field, transcript};
+use support::{built, config, events, field, run_paced, transcript};
 use wasmnet_host::{DeviceOptions, Host, HostSockets, Network};
 
 /// A loopback TCP responder on its own thread: it answers every request with `BODY`.
@@ -99,55 +98,6 @@ impl Drop for Responder {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-    }
-}
-
-/// The embedder's waker: a flag and a condition variable.
-#[derive(Default)]
-struct Woken {
-    flag: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl Wake for Woken {
-    fn wake(self: Arc<Self>) {
-        *self.flag.lock().unwrap() = true;
-        self.cv.notify_all();
-    }
-}
-
-/// Runs `network` paced by the wall clock until `done` says so, or `limit` passed: virtual time
-/// never runs ahead of real time, and a device woken by real I/O runs at once.
-fn run_paced(network: &mut Network, done: impl Fn(&Network) -> bool, limit: Duration) -> bool {
-    let woken = Arc::new(Woken::default());
-    network.set_outside_waker(Some(Waker::from(woken.clone())));
-    let start = Instant::now();
-    loop {
-        let real = start.elapsed().as_nanos() as u64;
-        network.woken_outside();
-        network
-            .run_until(real.max(network.now()))
-            .unwrap_or_else(|e| panic!("{e}\n{}", transcript(&network.journal())));
-        if done(network) {
-            network.set_outside_waker(None);
-            return true;
-        }
-        if start.elapsed() > limit {
-            network.set_outside_waker(None);
-            return false;
-        }
-        let now = start.elapsed().as_nanos() as u64;
-        let wait = network
-            .next_event_time()
-            .map_or(Duration::from_millis(20), |t| {
-                Duration::from_nanos(t.saturating_sub(now))
-            })
-            .min(Duration::from_millis(20));
-        let mut flag = woken.flag.lock().unwrap();
-        if !*flag {
-            flag = woken.cv.wait_timeout(flag, wait).unwrap().0;
-        }
-        *flag = false;
     }
 }
 

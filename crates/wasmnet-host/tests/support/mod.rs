@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::task::{Wake, Waker};
+use std::time::{Duration, Instant};
 
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
 use wasmnet_host::wasmtime::component::Component;
@@ -296,4 +298,53 @@ pub fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// The embedder's waker: a flag and a condition variable.
+#[derive(Default)]
+pub struct Woken {
+    flag: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        *self.flag.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Runs `network` paced by the wall clock (for a network with real input, an uplink's) until `done` says so, or `limit` passed: virtual time
+/// never runs ahead of real time, and a device woken by real I/O runs at once.
+pub fn run_paced(network: &mut Network, done: impl Fn(&Network) -> bool, limit: Duration) -> bool {
+    let woken = Arc::new(Woken::default());
+    network.set_outside_waker(Some(Waker::from(woken.clone())));
+    let start = Instant::now();
+    loop {
+        let real = start.elapsed().as_nanos() as u64;
+        network.woken_outside();
+        network
+            .run_until(real.max(network.now()))
+            .unwrap_or_else(|e| panic!("{e}\n{}", transcript(&network.journal())));
+        if done(network) {
+            network.set_outside_waker(None);
+            return true;
+        }
+        if start.elapsed() > limit {
+            network.set_outside_waker(None);
+            return false;
+        }
+        let now = start.elapsed().as_nanos() as u64;
+        let wait = network
+            .next_event_time()
+            .map_or(Duration::from_millis(20), |t| {
+                Duration::from_nanos(t.saturating_sub(now))
+            })
+            .min(Duration::from_millis(20));
+        let mut flag = woken.flag.lock().unwrap();
+        if !*flag {
+            flag = woken.cv.wait_timeout(flag, wait).unwrap().0;
+        }
+        *flag = false;
+    }
 }
