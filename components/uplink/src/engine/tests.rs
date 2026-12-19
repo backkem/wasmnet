@@ -681,3 +681,199 @@ fn stun_is_answered_with_the_host_sockets_address() {
     assert!(n.up.take_requests().is_empty());
     assert_eq!(n.events("uplink-refused")[0].get("reason"), Some("no-rule"));
 }
+
+const FORWARDS: &str = "tcp 127.0.0.1:0 to 10.0.0.5:80";
+const PEER: &str = "127.0.0.1:50000";
+
+/// A network with a forward to `10.0.0.5:80`, behind router port 0, which the router's side
+/// stands for; its listener up at `127.0.0.1:47080`.
+fn forwarding(extra: &[(&str, &str)]) -> Net {
+    let mut p = vec![
+        ("port0.ipv4", "10.0.0.254/24"),
+        ("uplink.forwards", FORWARDS),
+    ];
+    p.extend_from_slice(extra);
+    let mut n = Net::new(&p);
+    n.side.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(
+            IpAddress::Ipv4("10.0.0.5".parse().unwrap()),
+            24,
+        ));
+    });
+    assert_eq!(
+        n.up.take_requests(),
+        [Request::Listen {
+            forward: 0,
+            at: sa("127.0.0.1:0")
+        }]
+    );
+    n.up.listening(0, Ok(sa("127.0.0.1:47080")));
+    n
+}
+
+/// A server on the router's side at `port`.
+fn server(n: &mut Net, port: u16) -> SocketHandle {
+    let mut s = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    );
+    s.listen(port).unwrap();
+    n.sockets.add(s)
+}
+
+#[test]
+fn a_forward_listens_where_the_host_bound_it_or_says_why_not() {
+    let mut n = forwarding(&[]);
+    let up = n.events("uplink-forward-listening");
+    assert_eq!(up.len(), 1);
+    assert_eq!(
+        up[0].get("listen"),
+        Some("127.0.0.1:47080"),
+        "the bound address"
+    );
+    assert_eq!(up[0].get("to"), Some("10.0.0.5:80"));
+    n.up.listening(0, Err(ListenError::Denied));
+    n.up.listening(0, Err(ListenError::Bind("address-in-use".into())));
+    let refused = n.events("uplink-forward-refused");
+    assert_eq!(refused[0].get("reason"), Some("host-denied"));
+    assert_eq!(refused[1].get("reason"), Some("host-bind"));
+    assert_eq!(refused[1].get("error"), Some("address-in-use"));
+}
+
+#[test]
+fn a_forwarded_connection_is_opened_inside_and_carried_through_a_half_close() {
+    let mut n = forwarding(&[]);
+    let srv = server(&mut n, 80);
+    let flow = n.up.accepted(n.now, 0, sa(PEER)).expect("a flow");
+    let accepted = n.events("uplink-forward-accepted");
+    assert_eq!(accepted[0].get("from"), Some(PEER));
+    assert_eq!(accepted[0].get("listen"), Some("127.0.0.1:47080"));
+    assert_eq!(accepted[0].get("inside-from"), Some("10.255.255.2:49152"));
+    // Nothing is read from the host before the inside answered.
+    assert_eq!(n.up.send_room(flow), Some(0));
+    assert_eq!(n.up.inside_step(flow, 100), InsideStep::Pending);
+    n.settle(1);
+    n.settle(1);
+    assert_eq!(n.sock(srv).state(), tcp::State::Established);
+    // The inside server sees the uplink's own address as its peer, not the host's.
+    assert_eq!(
+        n.sock(srv).remote_endpoint().map(|e| e.to_string()),
+        Some("10.255.255.2:49152".to_owned())
+    );
+    assert!(n.up.send_room(flow).unwrap() > 0);
+    n.up.host_bytes(flow, b"GET / HTTP/1.1\r\n\r\n");
+    // The client shuts its sending side and waits for the answer.
+    n.up.host_end(flow, false);
+    n.settle(1);
+    n.settle(1);
+    let mut got = [0u8; 64];
+    let k = n.sock(srv).recv_slice(&mut got).unwrap();
+    assert_eq!(&got[..k], b"GET / HTTP/1.1\r\n\r\n");
+    assert!(
+        !n.sock(srv).may_recv(),
+        "the client's FIN reached the server"
+    );
+    n.sock(srv).send_slice(b"hello").unwrap();
+    n.sock(srv).close();
+    n.settle(1);
+    n.settle(1);
+    assert_eq!(
+        n.up.inside_step(flow, 100),
+        InsideStep::Data(b"hello".to_vec())
+    );
+    assert_eq!(n.up.inside_step(flow, 100), InsideStep::End);
+    n.up.host_done(flow);
+    for _ in 0..5 {
+        n.settle(1_000);
+    }
+    let closed = n.events("uplink-flow-closed");
+    assert_eq!(closed.len(), 1, "{:?}", n.up.take_events());
+    assert_eq!(closed[0].get("from"), Some(PEER));
+    assert_eq!(closed[0].get("to"), Some("10.0.0.5:80"));
+    assert_eq!(closed[0].get("inside-from"), Some("10.255.255.2:49152"));
+    assert_eq!(closed[0].get("bytes-in"), Some("18"));
+    assert_eq!(closed[0].get("bytes-out"), Some("5"));
+    assert_eq!(n.up.flow_count(), 0);
+    let counters = n.up.counter_list();
+    assert!(counters.contains(&("uplink-forward-accepted".to_owned(), 1)));
+}
+
+#[test]
+fn two_forwarded_connections_at_once_each_from_a_port_of_its_own() {
+    let mut n = forwarding(&[]);
+    let srv = [server(&mut n, 80), server(&mut n, 80)];
+    let a = n.up.accepted(n.now, 0, sa(PEER)).unwrap();
+    let b = n.up.accepted(n.now, 0, sa("127.0.0.1:50001")).unwrap();
+    let from: Vec<_> = n
+        .events("uplink-forward-accepted")
+        .iter()
+        .map(|e| e.get("inside-from").unwrap().to_owned())
+        .collect();
+    assert_eq!(from, ["10.255.255.2:49152", "10.255.255.2:49153"]);
+    n.settle(1);
+    n.settle(1);
+    for s in srv {
+        assert_eq!(n.sock(s).state(), tcp::State::Established);
+    }
+    n.up.host_bytes(a, b"a");
+    n.up.host_bytes(b, b"b");
+    n.settle(1);
+    n.settle(1);
+    // Each server got its own client's byte; the two flows are apart.
+    let mut seen = Vec::new();
+    for s in srv {
+        let mut got = [0u8; 4];
+        let k = n.sock(s).recv_slice(&mut got).unwrap();
+        seen.push(got[..k].to_vec());
+    }
+    seen.sort();
+    assert_eq!(seen, [b"a".to_vec(), b"b".to_vec()]);
+    // Idle, both stay open: nothing of the uplink's own ends a quiet flow.
+    for _ in 0..120 {
+        n.settle(1_000);
+    }
+    assert_eq!(n.up.flow_count(), 2);
+    assert_eq!(n.up.send_room(a).map(|r| r > 0), Some(true));
+}
+
+#[test]
+fn a_forward_refused_inside_or_unanswered_says_so() {
+    // Nothing listens on the inside port: a reset, at once.
+    let mut n = forwarding(&[]);
+    let flow = n.up.accepted(n.now, 0, sa(PEER)).unwrap();
+    n.settle(1);
+    n.settle(1);
+    assert_eq!(n.up.send_room(flow), None, "the host stops reading");
+    assert_eq!(n.up.inside_step(flow, 100), InsideStep::End, "and closes");
+    n.up.host_done(flow);
+    n.settle(1);
+    let refused = n.events("uplink-forward-refused");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].get("reason"), Some("inside-refused"));
+    assert_eq!(refused[0].get("from"), Some(PEER));
+    assert_eq!(n.up.flow_count(), 0);
+    // An inside address nobody answers for: given up after the connect bound.
+    let mut n = Net::new(&[
+        ("port0.ipv4", "10.0.0.254/24"),
+        ("uplink.forwards", "tcp 127.0.0.1:0 to 10.0.0.6:80"),
+    ]);
+    let flow = n.up.accepted(0, 0, sa(PEER)).unwrap();
+    for _ in 0..12 {
+        n.settle(1_000);
+    }
+    assert_eq!(n.up.inside_step(flow, 100), InsideStep::End);
+    n.up.host_done(flow);
+    n.settle(1);
+    let refused = n.events("uplink-forward-refused");
+    assert_eq!(refused[0].get("reason"), Some("inside-unreachable"));
+}
+
+#[test]
+fn forwarded_flows_count_against_the_flow_bound() {
+    let mut n = forwarding(&[("uplink.max-flows", "1")]);
+    assert!(n.up.accepted(n.now, 0, sa(PEER)).is_some());
+    assert_eq!(n.up.accepted(n.now, 0, sa("127.0.0.1:50001")), None);
+    let refused = n.events("uplink-forward-refused");
+    assert_eq!(refused[0].get("reason"), Some("table-full"));
+    assert_eq!(refused[0].get("from"), Some("127.0.0.1:50001"));
+}

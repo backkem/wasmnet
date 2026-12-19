@@ -55,6 +55,9 @@ pub enum Request {
     /// Open a host UDP socket of the family (`ipv6`) for mapping `flow`, bound to the wildcard
     /// and an ephemeral port.
     Udp { flow: u64, ipv6: bool },
+    /// Listen on the host at `at` for forward `forward` (`uplink.forwards`), and hand every
+    /// connection accepted there to [`Uplink::accepted`].
+    Listen { forward: usize, at: SocketAddr },
     /// Learn the host's default-route source address of the family without sending anything:
     /// a UDP socket connected to `to`, its local address read.
     Probe { ipv6: bool, to: SocketAddr },
@@ -69,6 +72,20 @@ pub enum ConnectError {
     Denied,
     /// Unreachable, timed out, or another failure: ICMP host unreachable.
     Unreachable,
+}
+
+/// How long the uplink waits for an inside server to answer a forwarded connection.
+pub const FORWARD_CONNECT_NS: u64 = 10_000_000_000;
+/// The uplink's own ports for forwarded connections, taken in turn.
+const FORWARD_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+
+/// How a forward's listener failed on the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListenError {
+    /// The host's grant does not allow listening there.
+    Denied,
+    /// The host refused it otherwise (the address in use, not the host's), in the host's words.
+    Bind(String),
 }
 
 /// What the inside sent on a flow, for the host.
@@ -106,6 +123,22 @@ struct Flow {
     host_done: bool,
     /// The host ended its direction with a reset.
     host_reset: bool,
+    /// A forwarded flow's own: it came in, and the uplink opens it inside.
+    inbound: Option<Inbound>,
+}
+
+/// What a forwarded flow keeps besides a flow's own: `src` is the host's peer, `dst` the inside
+/// address, `host` the address listened on.
+#[derive(Debug)]
+struct Inbound {
+    /// The uplink's own address and port the inside connection comes from.
+    from: SocketAddr,
+    /// When it was accepted.
+    opened_at: u64,
+    /// The inside server answered.
+    established: bool,
+    /// Why the inside connection ended before it was up.
+    failed: Option<&'static str>,
 }
 
 /// The counters, in the order `counters` lists them.
@@ -125,6 +158,8 @@ pub struct Counters {
     pub datagrams_out: u64,
     pub datagrams_in: u64,
     pub stun_answers: u64,
+    pub forward_accepted: u64,
+    pub forward_refused: u64,
 }
 
 /// smoltcp's device: frames from the router in, frames for the router out.
@@ -236,6 +271,10 @@ pub struct Uplink {
     udp_by_inside: BTreeMap<SocketAddr, u64>,
     /// The host's default-route source per family (IPv4, IPv6), for STUN answers.
     probed: (udp::Probe, udp::Probe),
+    /// What each forward's listener bound, once it is up.
+    forwards_bound: Vec<Option<SocketAddr>>,
+    /// The next of the uplink's own ports to try for a forwarded flow.
+    next_port: u16,
 }
 
 impl Uplink {
@@ -268,6 +307,16 @@ impl Uplink {
         }
         iface.set_any_ip(true);
         let rules = config.allow.clone();
+        let requests = config
+            .forwards
+            .iter()
+            .enumerate()
+            .map(|(forward, f)| Request::Listen {
+                forward,
+                at: f.listen,
+            })
+            .collect();
+        let forwards_bound = vec![None; config.forwards.len()];
         Uplink {
             config,
             mac,
@@ -280,7 +329,7 @@ impl Uplink {
             flows: BTreeMap::new(),
             by_tuple: BTreeMap::new(),
             next_flow: 1,
-            requests: VecDeque::new(),
+            requests,
             events: Vec::new(),
             traced: BTreeSet::new(),
             dns: Dns::default(),
@@ -288,6 +337,8 @@ impl Uplink {
             udp: BTreeMap::new(),
             udp_by_inside: BTreeMap::new(),
             probed: (udp::Probe::NotAsked, udp::Probe::NotAsked),
+            forwards_bound,
+            next_port: *FORWARD_PORTS.start(),
         }
     }
 
@@ -570,6 +621,7 @@ impl Uplink {
                 bytes_in: 0,
                 host_done: false,
                 host_reset: false,
+                inbound: None,
             },
         );
         self.by_tuple.insert((src, dst), id);
@@ -589,6 +641,152 @@ impl Uplink {
             }
             _ => dst,
         }
+    }
+
+    /// The host's listener for forward `forward` is up at `result` (the address it bound), or
+    /// failed.
+    pub fn listening(&mut self, forward: usize, result: Result<SocketAddr, ListenError>) {
+        let Some(f) = self.config.forwards.get(forward).copied() else {
+            return;
+        };
+        match result {
+            Ok(bound) => {
+                if let Some(b) = self.forwards_bound.get_mut(forward) {
+                    *b = Some(bound);
+                }
+                self.event(
+                    "uplink-forward-listening",
+                    vec![("listen", bound.to_string()), ("to", f.to.to_string())],
+                );
+            }
+            Err(e) => {
+                self.counters.forward_refused += 1;
+                let (reason, error) = match e {
+                    ListenError::Denied => ("host-denied", None),
+                    ListenError::Bind(words) => ("host-bind", Some(words)),
+                };
+                let mut fields = vec![
+                    ("listen", f.listen.to_string()),
+                    ("to", f.to.to_string()),
+                    ("reason", reason.to_owned()),
+                ];
+                if let Some(words) = error {
+                    fields.push(("error", words));
+                }
+                self.event("uplink-forward-refused", fields);
+            }
+        }
+    }
+
+    /// The host accepted a connection from `peer` on forward `forward`'s listener, at `now`: the
+    /// flow that carries it, its inside connection opening from the uplink's own address; `None`
+    /// if it is refused (the flow table is full), and the host closes it.
+    pub fn accepted(&mut self, now: u64, forward: usize, peer: SocketAddr) -> Option<u64> {
+        let f = self.config.forwards.get(forward).copied()?;
+        let listen = self
+            .forwards_bound
+            .get(forward)
+            .copied()
+            .flatten()
+            .unwrap_or(f.listen);
+        let refuse = |up: &mut Uplink, reason: &str| {
+            up.counters.forward_refused += 1;
+            up.event(
+                "uplink-forward-refused",
+                vec![
+                    ("listen", listen.to_string()),
+                    ("from", peer.to_string()),
+                    ("to", f.to.to_string()),
+                    ("reason", reason.to_owned()),
+                ],
+            );
+        };
+        if self.flow_count() >= self.config.max_flows as usize {
+            refuse(self, "table-full");
+            return None;
+        }
+        let own = match f.to.ip() {
+            IpAddr::V4(_) => self.config.ipv4.map(|s| IpAddr::V4(s.uplink)),
+            IpAddr::V6(_) => self.config.ipv6.map(|s| IpAddr::V6(s.uplink)),
+        };
+        let (Some(own), Some(port)) = (own, self.forward_port(f.to.ip())) else {
+            refuse(self, "table-full");
+            return None;
+        };
+        let local = SocketAddr::new(own, port);
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket.set_congestion_control(tcp::CongestionControl::Reno);
+        socket.set_timeout(Some(smoltcp::time::Duration::from_micros(
+            FORWARD_CONNECT_NS / 1_000,
+        )));
+        let remote = (smol(f.to.ip()), f.to.port());
+        if socket
+            .connect(self.iface.context(), remote, (smol(own), port))
+            .is_err()
+        {
+            refuse(self, "inside-refused");
+            return None;
+        }
+        let socket = self.sockets.add(socket);
+        let id = self.next_flow;
+        self.next_flow += 1;
+        self.flows.insert(
+            id,
+            Flow {
+                src: peer,
+                dst: f.to,
+                host: listen,
+                state: State::Open { socket },
+                bytes_out: 0,
+                bytes_in: 0,
+                host_done: false,
+                host_reset: false,
+                inbound: Some(Inbound {
+                    from: local,
+                    opened_at: now,
+                    established: false,
+                    failed: None,
+                }),
+            },
+        );
+        self.counters.forward_accepted += 1;
+        self.event(
+            "uplink-forward-accepted",
+            vec![
+                ("from", peer.to_string()),
+                ("listen", listen.to_string()),
+                ("to", f.to.to_string()),
+                ("inside-from", local.to_string()),
+            ],
+        );
+        self.iface
+            .poll(instant(now), &mut self.phy, &mut self.sockets);
+        Some(id)
+    }
+
+    /// The next of the uplink's own ports no forwarded flow to `to`'s family holds.
+    fn forward_port(&mut self, to: IpAddr) -> Option<u16> {
+        let span = u32::from(*FORWARD_PORTS.end() - *FORWARD_PORTS.start()) + 1;
+        for _ in 0..span {
+            let port = self.next_port;
+            self.next_port = if port == *FORWARD_PORTS.end() {
+                *FORWARD_PORTS.start()
+            } else {
+                port + 1
+            };
+            let taken = self.flows.values().any(|f| {
+                f.inbound
+                    .as_ref()
+                    .is_some_and(|i| i.from.port() == port && i.from.is_ipv4() == to.is_ipv4())
+            });
+            if !taken {
+                return Some(port);
+            }
+        }
+        None
     }
 
     /// What the host is asked to start, oldest first.
@@ -690,8 +888,9 @@ impl Uplink {
     pub fn send_room(&mut self, flow: u64) -> Option<usize> {
         let s = self.socket(flow)?;
         if !s.may_send() {
-            // Still opening (SYN-RECEIVED): nothing yet, but more to come.
-            return (s.state() == tcp::State::SynReceived).then_some(0);
+            // Still opening (SYN-RECEIVED, or SYN-SENT for a forwarded flow): nothing yet, but more
+            // to come.
+            return matches!(s.state(), tcp::State::SynReceived | tcp::State::SynSent).then_some(0);
         }
         Some(s.send_capacity() - s.send_queue())
     }
@@ -742,7 +941,9 @@ impl Uplink {
             return InsideStep::Data(buf);
         }
         match s.state() {
-            tcp::State::Listen | tcp::State::SynReceived => InsideStep::Pending,
+            tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => {
+                InsideStep::Pending
+            }
             _ if s.may_recv() => InsideStep::Pending,
             _ => InsideStep::End,
         }
@@ -781,6 +982,31 @@ impl Uplink {
     pub fn poll(&mut self, now: u64) -> Vec<Vec<u8>> {
         self.iface
             .poll(instant(now), &mut self.phy, &mut self.sockets);
+        // Forwarded flows: the inside server answered, or the connection ended before it did (a
+        // reset at once, or no answer within the connect bound).
+        for f in self.flows.values_mut() {
+            let (Some(i), State::Open { socket }) = (f.inbound.as_mut(), &f.state) else {
+                continue;
+            };
+            if i.established || i.failed.is_some() {
+                continue;
+            }
+            let s = self.sockets.get_mut::<tcp::Socket>(*socket);
+            match s.state() {
+                tcp::State::SynSent => {}
+                tcp::State::Closed | tcp::State::TimeWait => {
+                    i.failed = Some(if now.saturating_sub(i.opened_at) >= FORWARD_CONNECT_NS {
+                        "inside-unreachable"
+                    } else {
+                        "inside-refused"
+                    });
+                }
+                _ => {
+                    i.established = true;
+                    s.set_timeout(None);
+                }
+            }
+        }
         let over: Vec<u64> = self
             .flows
             .iter()
@@ -795,7 +1021,19 @@ impl Uplink {
             .collect();
         for id in over {
             if let Some(f) = self.flows.get(&id) {
-                let fields = vec![
+                if let Some(reason) = f.inbound.as_ref().and_then(|i| i.failed) {
+                    self.counters.forward_refused += 1;
+                    let fields = vec![
+                        ("listen", f.host.to_string()),
+                        ("from", f.src.to_string()),
+                        ("to", f.dst.to_string()),
+                        ("reason", reason.to_owned()),
+                    ];
+                    self.event("uplink-forward-refused", fields);
+                    self.forget(id);
+                    continue;
+                }
+                let mut fields = vec![
                     ("proto", "tcp".to_owned()),
                     ("from", f.src.to_string()),
                     ("to", f.dst.to_string()),
@@ -806,6 +1044,10 @@ impl Uplink {
                         if f.host_reset { "reset" } else { "closed" }.to_owned(),
                     ),
                 ];
+                if let Some(i) = &f.inbound {
+                    fields.push(("inside-from", i.from.to_string()));
+                    fields.push(("listen", f.host.to_string()));
+                }
                 self.event("uplink-flow-closed", fields);
             }
             self.forget(id);
@@ -861,6 +1103,8 @@ impl Uplink {
             ("uplink-datagrams-out", c.datagrams_out),
             ("uplink-datagrams-in", c.datagrams_in),
             ("uplink-stun-answers", c.stun_answers),
+            ("uplink-forward-accepted", c.forward_accepted),
+            ("uplink-forward-refused", c.forward_refused),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
@@ -910,6 +1154,12 @@ impl Uplink {
                             format!("{}", s.state()).to_lowercase()
                         }
                     };
+                    if let Some(i) = &f.inbound {
+                        return format!(
+                            "tcp-in {} -> {} listen {} from {} {} out {} in {}",
+                            f.src, f.dst, f.host, i.from, state, f.bytes_out, f.bytes_in
+                        );
+                    }
                     format!(
                         "tcp {} -> {} host {} {} out {} in {}",
                         f.src, f.dst, f.host, state, f.bytes_out, f.bytes_in

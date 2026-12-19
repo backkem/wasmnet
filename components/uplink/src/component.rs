@@ -42,7 +42,7 @@ use wit_bindgen::{StreamResult, spawn_local};
 use crate::Uplink;
 use crate::config::{self, Config};
 use crate::dns::Lookup;
-use crate::engine::{ConnectError, InsideStep, Request, UdpStep};
+use crate::engine::{ConnectError, InsideStep, ListenError, Request, UdpStep};
 
 wit_bindgen::generate!({
     world: "wasmnet:uplink/uplink",
@@ -212,6 +212,7 @@ async fn driver() {
                     Request::Lookup { name } => Box::pin(lookup_job(name)),
                     Request::Udp { flow, ipv6 } => Box::pin(udp_job(flow, ipv6)),
                     Request::Probe { ipv6, to } => Box::pin(probe_job(ipv6, to)),
+                    Request::Listen { forward, at } => Box::pin(listen_job(forward, at)),
                 });
             }
             flush_events();
@@ -415,6 +416,76 @@ async fn host_to_inside(flow: u64, socket: &TcpSocket) {
             Either::Check(()) => return,
         }
     }
+}
+
+/// `AddressInUse` as `address-in-use`: an error code in the journal's words.
+fn kebab(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().take_while(|c| c.is_ascii_alphanumeric()) {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push('-');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn listen_error(e: &ErrorCode) -> ListenError {
+    match e {
+        ErrorCode::AccessDenied => ListenError::Denied,
+        other => ListenError::Bind(kebab(&format!("{other:?}"))),
+    }
+}
+
+/// One forward's listener on the host: bound and listening at `at`, then every connection it
+/// accepts handed to the engine, which opens it inside; refused ones are closed at once.
+async fn listen_job(forward: usize, at: SocketAddr) {
+    let listened = TcpSocket::create(family(at.is_ipv6())).and_then(|s| {
+        s.bind(wit_addr(at))?;
+        let accepted = s.listen()?;
+        let bound = s.get_local_address()?;
+        Ok((s, accepted, std_addr(bound)))
+    });
+    let (_listener, mut accepted) = match listened {
+        Ok((s, accepted, bound)) => {
+            with_up(|u| u.listening(forward, Ok(bound)));
+            progress();
+            (s, accepted)
+        }
+        Err(e) => {
+            with_up(|u| u.listening(forward, Err(listen_error(&e))));
+            progress();
+            return;
+        }
+    };
+    loop {
+        let (status, sockets) = accepted.read(Vec::with_capacity(4)).await;
+        for socket in sockets {
+            let peer = socket
+                .get_remote_address()
+                .map(std_addr)
+                .unwrap_or_else(|_| wildcard(at.is_ipv6()));
+            match with_up(|u| u.accepted(now(), forward, peer)).flatten() {
+                Some(flow) => {
+                    JOBS.with(|j| j.borrow_mut().push(Box::pin(inbound_job(flow, socket))))
+                }
+                None => drop(socket),
+            }
+            progress();
+        }
+        if !matches!(status, StreamResult::Complete(_)) {
+            return;
+        }
+    }
+}
+
+/// One forwarded connection's host side: both directions until both ended, as an outbound
+/// flow's once connected.
+async fn inbound_job(flow: u64, socket: TcpSocket) {
+    both(inside_to_host(flow, &socket), host_to_inside(flow, &socket)).await;
+    drop(socket);
+    with_up(|u| u.host_done(flow));
+    progress();
 }
 
 /// The address a host socket reported, as a std address.
