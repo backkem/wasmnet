@@ -11,8 +11,10 @@
 //! The grant is deny by default: [`HostSockets::new`] lets nothing out, and each
 //! [`allow`](HostSockets::allow) names a destination prefix (and ports) a device may connect or
 //! send to, and hear datagrams from. Binding is allowed to the wildcard address and an ephemeral
-//! port only (what a connect or a first send does by itself), and listening never: nothing
-//! reaches a granted device unless it asked first.
+//! port (what a connect or a first send does by itself), and listening only on an address the
+//! grant names exactly ([`listen`](HostSockets::listen)), accepting there from the host's loopback
+//! unless it names more ([`accept_from`](HostSockets::accept_from)): nothing else reaches a granted
+//! device unless it asked first.
 //!
 //! wasmtime-wasi's sockets run on tokio: they register with its reactor, and its name lookup
 //! needs a runtime entered while it is polled. So a granted device's actor is polled inside
@@ -89,6 +91,10 @@ impl Allowed {
 pub struct HostSockets {
     allow: Vec<Allowed>,
     name_lookup: bool,
+    /// The addresses the device may listen on, exactly (port 0: any port of the address).
+    listen: Vec<SocketAddr>,
+    /// Whom an accepted connection may come from, besides the host's own loopback.
+    accept_from: Vec<Allowed>,
 }
 
 impl HostSockets {
@@ -116,6 +122,42 @@ impl HostSockets {
         self
     }
 
+    /// Also lets the device listen on `addr`, exactly: a bind to that address and port and a listener
+    /// there, nothing else (port 0: any port of that address, the host's pick included). Connections are accepted
+    /// from the host's loopback only, unless [`accept_from`](Self::accept_from) names more.
+    pub fn listen(mut self, addr: SocketAddr) -> Self {
+        self.listen.push(addr);
+        self
+    }
+
+    /// Also lets the device accept connections from `net/len`, on the addresses it may listen on.
+    pub fn accept_from(mut self, net: IpAddr, len: u8) -> Self {
+        self.accept_from.push(Allowed {
+            net,
+            len,
+            ports: 1..=u16::MAX,
+        });
+        self
+    }
+
+    /// Whether the grant lets the device listen on `addr`: an address it names, its port or any
+    /// port where it names 0.
+    fn listens_on(&self, addr: SocketAddr) -> bool {
+        !embeds_ipv4(addr.ip())
+            && self
+                .listen
+                .iter()
+                .any(|l| l.ip() == addr.ip() && (l.port() == 0 || l.port() == addr.port()))
+    }
+
+    /// Whether a connection from `peer` may be accepted: from the loopback, or a prefix
+    /// [`accept_from`](Self::accept_from) names; only on a grant that may listen at all.
+    fn accepts(&self, peer: SocketAddr) -> bool {
+        !self.listen.is_empty()
+            && !embeds_ipv4(peer.ip())
+            && (peer.ip().is_loopback() || self.accept_from.iter().any(|a| a.contains(peer)))
+    }
+
     /// Whether the grant lets the device connect or send to `addr`: never to an IPv4-mapped or
     /// IPv4-compatible IPv6 address.
     pub fn allows(&self, addr: SocketAddr) -> bool {
@@ -124,16 +166,19 @@ impl HostSockets {
 
     /// Whether the grant lets a device use `addr` for `use_`: a connect or a datagram to an
     /// allowed destination, a datagram from one, a bind to the wildcard address and an ephemeral
-    /// port; never a listener or an accepted connection.
+    /// port; a bind and a listener on an address it may listen on, and a connection accepted
+    /// there from a peer it accepts; nothing else.
     fn permits(&self, addr: SocketAddr, use_: SocketAddrUse) -> bool {
         match use_ {
             SocketAddrUse::TcpConnect | SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => {
                 self.allows(addr)
             }
+            SocketAddrUse::TcpBind if self.listens_on(addr) => true,
+            SocketAddrUse::TcpListen => self.listens_on(addr),
+            SocketAddrUse::TcpAccept => self.accepts(addr),
             SocketAddrUse::TcpBind | SocketAddrUse::UdpBind => {
                 addr.ip().is_unspecified() && addr.port() == 0 && !embeds_ipv4(addr.ip())
             }
-            _ => false,
         }
     }
 
@@ -240,5 +285,39 @@ mod tests {
         assert!(v6.allows(sa("[2001:db8::1]:80")));
         assert!(v6.allows(sa("[::1]:80")), "IPv6's own loopback is IPv6");
         assert!(v6.permits(sa("[::]:0"), SocketAddrUse::UdpBind));
+    }
+
+    #[test]
+    fn a_grant_listens_only_where_it_names_and_accepts_from_the_loopback() {
+        // Deny by default: no listener, no accepted connection, whatever is allowed out.
+        let out = HostSockets::new().allow("0.0.0.0".parse().unwrap(), 0);
+        assert!(!out.permits(sa("127.0.0.1:8080"), SocketAddrUse::TcpBind));
+        assert!(!out.permits(sa("127.0.0.1:8080"), SocketAddrUse::TcpListen));
+        assert!(!out.permits(sa("127.0.0.1:50000"), SocketAddrUse::TcpAccept));
+        // One address and port, exactly.
+        let g = HostSockets::new().listen(sa("127.0.0.1:8080"));
+        assert!(g.permits(sa("127.0.0.1:8080"), SocketAddrUse::TcpBind));
+        assert!(g.permits(sa("127.0.0.1:8080"), SocketAddrUse::TcpListen));
+        assert!(!g.permits(sa("127.0.0.1:8081"), SocketAddrUse::TcpListen));
+        assert!(!g.permits(sa("127.0.0.2:8080"), SocketAddrUse::TcpBind));
+        assert!(!g.permits(sa("0.0.0.0:8080"), SocketAddrUse::TcpListen));
+        assert!(!g.permits(sa("127.0.0.1:8080"), SocketAddrUse::UdpBind));
+        assert!(!g.permits(sa("127.0.0.1:8080"), SocketAddrUse::TcpConnect));
+        // Port 0: any port of the address.
+        let any = HostSockets::new().listen(sa("[::1]:0"));
+        assert!(any.permits(sa("[::1]:51234"), SocketAddrUse::TcpListen));
+        assert!(!any.permits(sa("127.0.0.1:51234"), SocketAddrUse::TcpListen));
+        // Accepted from the loopback only, unless a prefix is named.
+        assert!(g.permits(sa("127.0.0.1:50000"), SocketAddrUse::TcpAccept));
+        assert!(g.permits(sa("[::1]:50000"), SocketAddrUse::TcpAccept));
+        assert!(!g.permits(sa("192.168.1.20:50000"), SocketAddrUse::TcpAccept));
+        assert!(!g.permits(sa("[::ffff:127.0.0.1]:50000"), SocketAddrUse::TcpAccept));
+        let lan = g.clone().accept_from("192.168.1.0".parse().unwrap(), 24);
+        assert!(lan.permits(sa("192.168.1.20:50000"), SocketAddrUse::TcpAccept));
+        assert!(!lan.permits(sa("192.168.2.20:50000"), SocketAddrUse::TcpAccept));
+        // A prefix alone does not let a device listen.
+        let alone = HostSockets::new().accept_from("192.168.1.0".parse().unwrap(), 24);
+        assert!(!alone.permits(sa("192.168.1.20:50000"), SocketAddrUse::TcpAccept));
+        assert!(!alone.permits(sa("127.0.0.1:50000"), SocketAddrUse::TcpAccept));
     }
 }
