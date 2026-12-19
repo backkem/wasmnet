@@ -424,6 +424,7 @@ Unknown `uplink.*` keys are errors.
 | `uplink.udp-timeout` | duration, 1s..=3600s | `30s` | How long a UDP mapping lives without a datagram either way. |
 | `uplink.stun-port` | integer, 1..=65535 but 53, or `off` | `3478` | The UDP port on the uplink's own addresses where it answers STUN Binding requests. |
 | `uplink.stun-address` | IP addresses, at most one per family | none | The address a STUN answer names; without it, the host socket's own address when specific, else the host's default-route source (if the grant allows learning it), else loopback ([uplink.md](uplink.md#flows)). |
+| `uplink.forwards` | ways in, a list of `tcp <host address>:<port> to <inside address>:<port>` | none: nothing comes in | The uplink listens on the host address (port 0: one the host picks, named by `uplink-forward-listening`) and opens each accepted connection to the inside address from its own ([uplink.md](uplink.md#ways-in)). Refused at start unless the router reaches the inside address through another port, the uplink has an address of its family, and it is not the router's own. At most 16. The host's grant must name the listener. |
 
 Its commands are the router's plus `uplink-allow-add <rule>`, `uplink-allow-remove <rule>`,
 `uplink-rules` and `uplink-flows`; its counters the router's, then `uplink-*`

@@ -7,6 +7,8 @@ resolver knows. The uplink is that way out, at one edge: **the router**. Devices
 their own stacks and open ordinary sockets to real addresses; the router routes those flows to
 its uplink, which carries them on the host's sockets. No other device is ever given the host's
 sockets, and a network whose routers have no uplink is what it always was.
+The same edge is also a way in ([below](#ways-in)): a host address the uplink listens on,
+each connection opened to a server inside.
 
 ```text
  the real network (the host's sockets, granted by the embedder)
@@ -182,8 +184,65 @@ above. At start the image logs the uplink's port, MAC, addresses and rule count.
 `uplink-tcp-flows` (opened, in all), `uplink-flows` (now), `uplink-refused`, `uplink-bytes-out`,
 `uplink-bytes-in`, `uplink-dns-queries`, `uplink-lookups`, `uplink-dns-names`,
 `uplink-dns-waiting`, `uplink-dropped`, `uplink-malformed`, `uplink-rules`, `uplink-udp-flows`
-(mappings opened, in all), `uplink-datagrams-out`, `uplink-datagrams-in`, `uplink-stun-answers`.
-`uplink-flows` counts TCP flows and UDP mappings together, and `uplink.max-flows` bounds both.
+(mappings opened, in all), `uplink-datagrams-out`, `uplink-datagrams-in`, `uplink-stun-answers`,
+`uplink-forward-accepted`, `uplink-forward-refused` ([ways in](#ways-in)).
+`uplink-flows` counts TCP flows (forwarded ones included) and UDP mappings together, and
+`uplink.max-flows` bounds them all.
+
+## Ways in
+
+A forward is the way out's mirror at layer 4: a host address and port the uplink listens on,
+and the inside address each connection accepted there is opened to. A box serves something
+inside (a web server, a relay) and a program on the machine reaches it at a loopback port, with
+nothing of the inside's protocol known to the uplink or the host.
+
+```text
+uplink.forwards = tcp 127.0.0.1:8080 to 10.0.0.10:80
+```
+
+**Configuration only.** Forwards come from `uplink.forwards` (at most 16, TCP only) and do not
+change while the image runs. Each is checked when the image starts, and refused in words unless
+the router reaches the inside address through a port other than the uplink's (a connected prefix
+or a static route), the uplink has an address of that family on its port, and the address is not
+one of the router's own; a listener named twice is refused too.
+
+**The listener.** At start the uplink asks its host to bind and listen on each forward's
+address; port 0 is a port the host picks. `uplink-forward-listening {listen, to}` names the
+address actually bound, so an embedder (or a check) can listen on port 0 and read the port from
+the journal. A listener the host refuses is `uplink-forward-refused {listen, to, reason}` with
+`host-denied` (the grant names no such listener) or `host-bind` and the host's `error` (the
+address in use, not the host's), and nothing is retried.
+
+**Each connection.** The uplink opens the inside connection itself, as a client: from its own
+address on its port (`10.255.255.2` in the examples) and a port of its own taken in turn from
+49152 to 65535, skipping one a forwarded flow still holds. **The inside server sees the uplink's
+address as its peer, never the host's.** The real peer is named in the journal only:
+`uplink-forward-accepted {from, listen, to, inside-from}` when it is accepted, and the flow's
+`uplink-flow-closed` with `inside-from` and `listen` added when it ends. Until the inside server
+answers, nothing is read from the host connection. Then bytes move as on a flow out, both ways,
+each direction ended on its own: a client that shuts its sending side after its request still
+gets the answer, and the host connection is closed once the inside closed and every byte was
+delivered.
+
+**Refused.** A connection the inside resets (nothing listens on that port) is closed on the host
+and journalled `uplink-forward-refused {listen, from, to, reason inside-refused}`; one the inside
+does not answer in 10 s is `inside-unreachable`. A connection past `uplink.max-flows` is closed at
+once (`table-full`): forwarded flows count with the flows out and the UDP mappings.
+
+**What ends a flow.** Either side closing or resetting, or the inside's TCP giving up on
+retransmissions. Nothing of the uplink's own ends a quiet one: a connection kept alive and idle
+stays open, as long as both its ends keep it (the uplink sends no keep-alive of its own).
+
+**Who may come in.** Two locks again: the forward, which the embedder configures, and the host's
+grant, which must name the listener ([`listen`](#the-hosts-grant)). Connections are accepted from
+the host's loopback only unless the grant names more; one from elsewhere is refused by the host
+before the uplink sees it. Loopback is shared by everything on the machine: any program there can
+reach a forward on `127.0.0.1`.
+
+**Commands and counters.** `uplink-flows` lists a forwarded flow as `tcp-in <peer> -> <inside>
+listen <address> from <the uplink's address> <state> out <n> in <n>`, where `out` counts the
+inside's bytes sent to the host. Two counters follow `uplink-stun-answers`:
+`uplink-forward-accepted` and `uplink-forward-refused`.
 
 ## The host's grant
 
@@ -208,8 +267,11 @@ network.device_with_options("r0", &host.load("router-uplink.wasm")?, config, opt
 - **Deny by default.** `HostSockets::new()` lets nothing out and looks nothing up. Each `allow`
   (`allow_ports`) names a destination prefix a device may connect or send to (and hear datagrams
   from); `name_lookup(true)` lets it use the host's resolver. Binding is allowed to the wildcard
-  address and an ephemeral port only (what a connect or a first send does by itself); listening
-  and accepting never: nothing reaches a granted device unless it asked first. An IPv4-mapped or
+  address and an ephemeral port (what a connect or a first send does by itself), and to what
+  `listen` names exactly: one address and port, or any port of the address where it names 0,
+  where the device may also listen. A connection is accepted there from the host's loopback
+  only, unless `accept_from` names a prefix; wasmtime-wasi drops one the grant refuses before
+  the device sees it. Nothing else reaches a granted device unless it asked first. An IPv4-mapped or
   IPv4-compatible IPv6 address is refused for every use, whatever the grant allows, so no IPv6
   prefix reaches an IPv4 destination (wasmtime-wasi 50 refuses them too, as `invalid-argument`).
 - **Least host code.** There is no interface of ours between the uplink and the host: the uplink
@@ -259,12 +321,13 @@ out of a page is a layer 7 matter, for a level of its own.
 
 ## Sizes
 
-Built by `cargo xtask build` at this revision: `uplink.wasm` 690,579 bytes, `uplink-port.wasm`
-90,282 bytes, `router-uplink.wasm` 1,544,507 bytes (the router's 757,651 included).
+Built by `cargo xtask build` at this revision: `uplink.wasm` 742,403 bytes, `uplink-port.wasm`
+90,282 bytes, `router-uplink.wasm` 1,596,530 bytes (the router's 757,651 included).
 
 ## Not covered
 
 Not in this rung: an honest ICMP echo out where the platform allows one without privileges
 (Linux's `ping_group_range`, macOS's datagram ICMP sockets, Windows' `IcmpSendEcho`), which
 needs host code beyond `wasi:sockets`; raw protocols; a connect timeout of the uplink's own
-(today the host's); a recorded mode for replays.
+on a flow out (today the host's); forwards changed by commands while the image runs, and UDP
+forwards; a recorded mode for replays.
