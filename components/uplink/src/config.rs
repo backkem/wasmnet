@@ -18,10 +18,11 @@
 //! | `uplink.udp-timeout` | how long a UDP mapping lives without a datagram either way, 1s..=3600s | `30s` |
 //! | `uplink.stun-port` | the UDP port on the uplink's own addresses where it answers STUN Binding requests, or `off` | `3478` |
 //! | `uplink.stun-address` | the address a STUN answer names, at most one per family | the host socket's, else the host's default-route source, else loopback |
+//! | `uplink.forwards` | ways in, a list of `tcp <host address>:<port> to <inside address>:<port>` (at most 16): the uplink listens on the host's address and opens each accepted connection to the inside address from its own; the router must reach that address through another port | none: nothing comes in |
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use wasmnet_wire::{MacAddr, parse_duration};
 
@@ -31,6 +32,8 @@ use crate::rules::{Rule, parse_rule};
 pub const MAX_FLOWS: u32 = 4096;
 /// Most egress rules.
 pub const MAX_RULES: usize = 256;
+/// Most forwards.
+pub const MAX_FORWARDS: usize = 16;
 
 /// A config value that could not be used. The component logs it and traps.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -159,6 +162,8 @@ pub struct Config {
     pub stun_port: Option<u16>,
     /// The address a STUN answer names, per family (IPv4, IPv6), if the embedder gives one.
     pub stun_address: (Option<Ipv4Addr>, Option<Ipv6Addr>),
+    /// The ways in: a host address listened on, and the inside address each connection is opened to.
+    pub forwards: Vec<Forward>,
 }
 
 /// The router port `pairs` give the uplink (`port<N>.uplink = component`), if any. More than one,
@@ -312,6 +317,7 @@ impl Config {
                         | "udp-timeout"
                         | "stun-port"
                         | "stun-address"
+                        | "forwards"
                 )
             {
                 return Err(ConfigError::Unknown {
@@ -450,6 +456,7 @@ impl Config {
                 }
             }
         }
+        let forwards = forwards(&map, get("uplink.forwards"), port, ipv4, ipv6)?;
         Ok(Config {
             port,
             mac,
@@ -464,6 +471,7 @@ impl Config {
             udp_timeout_ns,
             stun_port,
             stun_address,
+            forwards,
         })
     }
 
@@ -476,6 +484,193 @@ impl Config {
     }
 }
 
+/// `uplink.forwards`: each parsed, and refused in words unless the router reaches its inside
+/// address through a port other than the uplink's (a connected prefix or a static route), from an
+/// address of the uplink's own of that family, and it is not one of the router's own addresses.
+fn forwards(
+    map: &BTreeMap<&str, &str>,
+    value: Option<&str>,
+    port: u32,
+    ipv4: Option<Side<Ipv4Addr>>,
+    ipv6: Option<Side<Ipv6Addr>>,
+) -> Result<Vec<Forward>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let mut forwards: Vec<Forward> = Vec::new();
+    for item in list(value) {
+        let refuse = |why: &str| invalid("uplink.forwards", item, why);
+        let f = parse_forward(item).map_err(|e| refuse(&e))?;
+        let to = f.to.ip();
+        let family = if to.is_ipv4() { "ipv4" } else { "ipv6" };
+        let has_side = match to {
+            IpAddr::V4(_) => ipv4.is_some(),
+            IpAddr::V6(_) => ipv6.is_some(),
+        };
+        if !has_side {
+            return Err(refuse(&format!(
+                "an inside address the uplink can open from: port{port}.{family} is not set"
+            )));
+        }
+        let router_own = map.iter().any(|(k, v)| {
+            k.starts_with("port")
+                && (k.ends_with(".ipv4") || k.ends_with(".ipv6"))
+                && Prefix::parse(v).is_some_and(|p| p.addr == to)
+        });
+        if router_own {
+            return Err(refuse(&format!("{to} is the router's own address")));
+        }
+        match reached_through(map, to) {
+            None => {
+                return Err(refuse(&format!(
+                    "the router has no route to {to}: it must be in a port's prefix or a route's"
+                )));
+            }
+            Some((_, Some(p))) if p == port => {
+                return Err(refuse(&format!(
+                    "the router reaches {to} through port {port}, the uplink's own"
+                )));
+            }
+            Some(_) => {}
+        }
+        if forwards.iter().any(|g| g.listen == f.listen) {
+            return Err(refuse(&format!("{} is listened on twice", f.listen)));
+        }
+        forwards.push(f);
+    }
+    if forwards.len() > MAX_FORWARDS {
+        return Err(invalid("uplink.forwards", value, "at most 16 forwards"));
+    }
+    Ok(forwards)
+}
+
+/// A forward: a host address the uplink listens on (`listen`; port 0 is any free port), and the
+/// inside address each connection accepted there is opened to (`to`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forward {
+    /// The host address and port listened on.
+    pub listen: SocketAddr,
+    /// The inside address and port each accepted connection is opened to.
+    pub to: SocketAddr,
+}
+
+impl fmt::Display for Forward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tcp {} to {}", self.listen, self.to)
+    }
+}
+
+/// `tcp <listen address>:<port> to <inside address>:<port>`, IPv6 addresses in brackets.
+pub fn parse_forward(text: &str) -> Result<Forward, String> {
+    let mut words = text.split_whitespace();
+    let (Some("tcp"), Some(listen), Some("to"), Some(to), None) = (
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+    ) else {
+        return Err("`tcp <address>:<port> to <address>:<port>`".to_owned());
+    };
+    let listen: SocketAddr = listen
+        .parse()
+        .map_err(|_| format!("`{listen}`: an address and a port to listen on"))?;
+    let to: SocketAddr = to
+        .parse()
+        .map_err(|_| format!("`{to}`: an inside address and a port"))?;
+    if listen.ip().is_multicast() || crate::packet::embeds_ipv4(listen.ip()) {
+        return Err(format!("`{listen}`: a unicast address to listen on"));
+    }
+    let inside = match to.ip() {
+        IpAddr::V4(a) => usable_v4(a),
+        IpAddr::V6(a) => usable_v6(a) && !is_link_local(a),
+    };
+    if !inside || to.port() == 0 {
+        return Err(format!(
+            "`{to}`: a unicast inside address that is not loopback, and a port"
+        ));
+    }
+    Ok(Forward { listen, to })
+}
+
+fn is_link_local(a: Ipv6Addr) -> bool {
+    a.segments()[0] & 0xffc0 == 0xfe80
+}
+
+/// How the router reaches an inside address, by its own keys: through a port's connected prefix
+/// or a static route (the longest match), and through which port.
+fn reached_through(map: &BTreeMap<&str, &str>, ip: IpAddr) -> Option<(u8, Option<u32>)> {
+    let mut best: Option<(u8, Option<u32>)> = None;
+    let mut consider = |len: u8, port: Option<u32>| {
+        if best.is_none_or(|(l, _)| len > l) {
+            best = Some((len, port));
+        }
+    };
+    let mut connected = Vec::new();
+    for (key, value) in map {
+        let Some(rest) = key.strip_prefix("port") else {
+            continue;
+        };
+        let Some((n, kind)) = rest.split_once('.') else {
+            continue;
+        };
+        let (Some(n), true) = (port_number(n), kind == "ipv4" || kind == "ipv6") else {
+            continue;
+        };
+        if let Some(p) = Prefix::parse(value).filter(|_| value.contains('/')) {
+            connected.push((p, n));
+            if p.contains(ip) {
+                consider(p.len, Some(n));
+            }
+        }
+    }
+    if let Some(routes) = map.get("routes") {
+        for route in list(routes) {
+            let mut words = route.split_whitespace();
+            let Some(dest) = words.next() else { continue };
+            let (mut via, mut port, mut tunnel) = (None, None, false);
+            while let Some(w) = words.next() {
+                match w {
+                    "via" => via = words.next().and_then(|v| v.parse::<IpAddr>().ok()),
+                    "port" => port = words.next().and_then(port_number),
+                    "tunnel" => {
+                        tunnel = true;
+                        words.next();
+                    }
+                    _ => {}
+                }
+            }
+            let dest = match dest {
+                "default" => match via {
+                    Some(IpAddr::V4(_)) => Prefix::parse("0.0.0.0/0"),
+                    Some(IpAddr::V6(_)) => Prefix::parse("::/0"),
+                    None => None,
+                },
+                d => Prefix::parse(d),
+            };
+            let Some(dest) = dest.filter(|d| d.contains(ip)) else {
+                continue;
+            };
+            // The port a route leaves by: its own, a tunnel's (never the uplink's), or the
+            // lowest port whose prefix holds its next hop.
+            let out = if tunnel {
+                None
+            } else {
+                port.or_else(|| {
+                    via.and_then(|v| {
+                        connected
+                            .iter()
+                            .filter(|(p, _)| p.contains(v))
+                            .map(|(_, n)| *n)
+                            .min()
+                    })
+                })
+            };
+            consider(dest.len, out);
+        }
+    }
+    best
+}
 fn usable_v4(a: Ipv4Addr) -> bool {
     !(a.is_loopback() || a.is_unspecified() || a.is_broadcast() || a.is_multicast())
 }
@@ -628,6 +823,101 @@ mod tests {
         assert_eq!(
             Prefix::parse("192.0.2.1").unwrap().to_string(),
             "192.0.2.1/32"
+        );
+    }
+
+    #[test]
+    fn a_forward_is_refused_at_configuration_unless_the_router_reaches_it() {
+        let with = |forwards: &str, extra: &[(&str, &str)]| {
+            let mut p = pairs(&[
+                ("port0.ipv4", "10.0.0.254/24"),
+                ("port1.ipv4", "10.255.255.1/30"),
+                ("port1.uplink", "component"),
+                (
+                    "routes",
+                    "default via 10.255.255.2,10.9.0.0/16 via 10.0.0.9",
+                ),
+                ("uplink.forwards", forwards),
+            ]);
+            p.extend(pairs(extra));
+            Config::from_pairs(&p, 1)
+        };
+        let c = with(
+            "tcp 127.0.0.1:8080 to 10.0.0.1:80, tcp [::1]:0 to 10.9.3.4:22",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            c.forwards,
+            [
+                Forward {
+                    listen: "127.0.0.1:8080".parse().unwrap(),
+                    to: "10.0.0.1:80".parse().unwrap(),
+                },
+                Forward {
+                    listen: "[::1]:0".parse().unwrap(),
+                    to: "10.9.3.4:22".parse().unwrap(),
+                },
+            ]
+        );
+        assert_eq!(
+            c.forwards[0].to_string(),
+            "tcp 127.0.0.1:8080 to 10.0.0.1:80"
+        );
+        assert!(
+            with("", &[]).unwrap().forwards.is_empty(),
+            "none by default"
+        );
+        let refused = |forwards: &str, extra: &[(&str, &str)], words: &str| {
+            let e = with(forwards, extra).unwrap_err().to_string();
+            assert!(e.contains(words), "{forwards}: {e}");
+        };
+        // Only the default route, through the uplink, reaches it.
+        refused(
+            "tcp 127.0.0.1:8080 to 192.0.2.1:80",
+            &[],
+            "through port 1, the uplink's own",
+        );
+        // In the uplink's own prefix.
+        refused(
+            "tcp 127.0.0.1:8080 to 10.255.255.3:80",
+            &[],
+            "through port 1",
+        );
+        // The router's own address.
+        refused(
+            "tcp 127.0.0.1:8080 to 10.0.0.254:80",
+            &[],
+            "the router's own address",
+        );
+        // No route at all, and a family the uplink's port has no address of.
+        refused(
+            "tcp 127.0.0.1:8080 to 192.0.2.1:80",
+            &[("routes", "")],
+            "no route",
+        );
+        refused(
+            "tcp 127.0.0.1:8080 to [fd00::1]:80",
+            &[],
+            "port1.ipv6 is not set",
+        );
+        // Malformed, an inside port 0, loopback inside, a listener twice.
+        refused(
+            "tcp 127.0.0.1 to 10.0.0.1:80",
+            &[],
+            "an address and a port to listen on",
+        );
+        refused(
+            "udp 127.0.0.1:53 to 10.0.0.1:53",
+            &[],
+            "`tcp <address>:<port> to",
+        );
+        refused("tcp 127.0.0.1:8080 to 10.0.0.1:0", &[], "and a port");
+        refused("tcp 127.0.0.1:8080 to 127.0.0.1:80", &[], "not loopback");
+        refused(
+            "tcp 127.0.0.1:8080 to 10.0.0.1:80,tcp 127.0.0.1:8080 to 10.0.0.2:80",
+            &[],
+            "listened on twice",
         );
     }
 }
