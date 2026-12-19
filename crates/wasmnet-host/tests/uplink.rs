@@ -41,6 +41,15 @@ const BODY: &str = "hello, inside";
 
 impl Responder {
     fn start() -> Responder {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+            BODY.len()
+        );
+        Responder::answering(answer.into_bytes())
+    }
+
+    /// A responder that answers every request with `answer`, as it is.
+    fn answering(answer: Vec<u8>) -> Responder {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("address");
@@ -71,11 +80,7 @@ impl Responder {
                 seen.lock()
                     .unwrap()
                     .push(text.lines().next().unwrap_or_default().to_owned());
-                let answer = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
-                    BODY.len()
-                );
-                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&answer);
                 let _ = stream.flush();
             }
         });
@@ -583,4 +588,50 @@ fn stun_answers_with_the_host_socket_two_destinations_share() {
     // Endpoint-independent mapping: both echoes saw the one host socket the answer named.
     assert_eq!(one.peers(), [stun], "{:?}", two.peers());
     assert_eq!(two.peers(), [stun]);
+}
+
+#[test]
+fn a_chunked_answer_is_read_through_the_uplink() {
+    // The body in four chunks, one with an extension, then a trailer: what a server that does not
+    // know its length ahead sends.
+    let answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+        5\r\nhello\r\n2;ext=1\r\n, \r\n6\r\ninside\r\n0\r\nTrailer-Field: x\r\n\r\n";
+    let responder = Responder::answering(answer.to_vec());
+    let port = responder.addr.port();
+    let host = host();
+    let url = format!("http://{INSIDE}:{port}/chunked");
+    let rule = format!("tcp to {INSIDE}/32 dport {port}");
+    let mut network = network(
+        &host,
+        "router-uplink",
+        r0_config(&rule),
+        Some(loopback_grant()),
+        &url,
+        None,
+    )
+    .expect("network");
+    assert!(
+        run_paced(&mut network, app_exited, Duration::from_secs(20)),
+        "the client did not finish\n{}",
+        transcript(&network.journal())
+    );
+    let journal = network.journal();
+    let log = transcript(&journal);
+    let done = events(&journal, "client", "http-get-done");
+    assert_eq!(done.len(), 1, "{log}");
+    assert_eq!(field(&done[0], "status"), "200", "{log}");
+    assert_eq!(
+        field(&done[0], "body-bytes"),
+        BODY.len().to_string(),
+        "{log}"
+    );
+    // Hashed as the same body with a length is (FNV-1a 64).
+    let fnv = BODY.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    assert_eq!(field(&done[0], "body-fnv"), format!("{fnv:016x}"), "{log}");
+    assert!(
+        events(&journal, "client", "http-get-error").is_empty(),
+        "{log}"
+    );
 }
