@@ -40,11 +40,13 @@
 //! * `http-get-error {url, error}`;
 //! * `http-get-summary {requests, ok, aborted, failed, connections}` at the end.
 //!
-//! Only `Content-Length` bodies and read-to-EOF bodies are understood (`Transfer-Encoding:
-//! chunked` is an error).
+//! A body is read as its `Content-Length` says, in the chunked transfer coding ([`chunked`]: RFC
+//! 9112, section 7.1; trailers read and dropped; counted and hashed as any body), or to the
+//! connection's end. Any other transfer coding (`gzip`, or `chunked` not last) is refused in words.
 
 #![deny(unsafe_code)]
 
+pub mod chunked;
 #[cfg(not(test))]
 mod component;
 
@@ -417,6 +419,8 @@ pub struct ResponseHead {
     /// `X-Instance` and `X-Version`: which instance answered (as http-server sends them).
     pub instance: Option<String>,
     pub app_version: Option<String>,
+    /// The body is in the chunked transfer coding (`Transfer-Encoding: chunked`, the only coding
+    /// taken); it overrides a `Content-Length`.
     pub chunked: bool,
     /// Bytes of the head, including the blank line.
     pub head_len: usize,
@@ -433,7 +437,14 @@ impl ResponseHead {
             .connection
             .as_deref()
             .is_some_and(|c| c.split(',').any(|t| t.trim() == "keep-alive"));
-        !close && (self.version >= 1 || keep) && self.content_length.is_some()
+        // A message with both framings may be a smuggling attempt: never reuse its connection
+        // (RFC 9112, section 6.3).
+        let framed = if self.chunked {
+            self.content_length.is_none()
+        } else {
+            self.content_length.is_some()
+        };
+        !close && (self.version >= 1 || keep) && framed
     }
 }
 
@@ -458,6 +469,7 @@ pub fn parse_response(buf: &[u8]) -> Head {
         Err(e) => return Head::Invalid(e.to_string()),
     };
     let text = |v: &[u8]| String::from_utf8_lossy(v).trim().to_owned();
+    let mut codings: Vec<String> = Vec::new();
     let mut head = ResponseHead {
         status: resp.code.unwrap_or(0),
         reason: resp.reason.unwrap_or_default().to_owned(),
@@ -482,12 +494,24 @@ pub fn parse_response(buf: &[u8]) -> Head {
             "connection" => head.connection = Some(text(h.value).to_ascii_lowercase()),
             "x-instance" => head.instance = Some(text(h.value)),
             "x-version" => head.app_version = Some(text(h.value)),
-            "transfer-encoding" => {
-                head.chunked = text(h.value).to_ascii_lowercase().contains("chunked")
-            }
+            "transfer-encoding" => codings.push(text(h.value).to_ascii_lowercase()),
             _ => {}
         }
         head.names.push(name);
+    }
+    if !codings.is_empty() {
+        let all = codings.join(",");
+        let list: Vec<&str> = all
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if list != ["chunked"] {
+            return Head::Invalid(format!(
+                "transfer coding {all:?} not supported (only chunked)"
+            ));
+        }
+        head.chunked = true;
     }
     Head::Complete(head)
 }
@@ -702,7 +726,28 @@ mod tests {
             matches!(parse_response(eof), Head::Complete(h) if !h.keeps_alive() && h.content_length.is_none())
         );
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(matches!(parse_response(chunked), Head::Complete(h) if h.chunked));
+        assert!(
+            matches!(parse_response(chunked), Head::Complete(h) if h.chunked && h.keeps_alive())
+        );
+        let listed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n";
+        assert!(matches!(parse_response(listed), Head::Complete(h) if h.chunked));
+        // Both framings: chunked wins, and the connection is not reused.
+        let both = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(parse_response(both), Head::Complete(h) if h.chunked && !h.keeps_alive()));
+        // Any other coding, or chunked not last, refused in words.
+        for te in [
+            "gzip",
+            "gzip, chunked",
+            "chunked, gzip",
+            "chunked\r\nTransfer-Encoding: gzip",
+            "identity",
+        ] {
+            let r = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te}\r\n\r\n");
+            let Head::Invalid(e) = parse_response(r.as_bytes()) else {
+                panic!("{te} taken")
+            };
+            assert!(e.contains("not supported (only chunked)"), "{te}: {e}");
+        }
         assert!(matches!(
             parse_response(b"SSH-2.0-x\r\n\r\n"),
             Head::Invalid(_)

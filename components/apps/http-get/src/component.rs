@@ -13,7 +13,8 @@ use wasip3::sockets::types::{ErrorCode, IpAddressFamily, TcpSocket};
 use wit_bindgen::{FutureReader, StreamReader, StreamResult, StreamWriter};
 
 use crate::{
-    APP, Command, Config, Fnv, Head, MAX_HEAD, Tally, Url, app_pairs, error_name, parse_response,
+    APP, Command, Config, Fnv, Head, MAX_HEAD, Tally, Url, app_pairs, chunked, error_name,
+    parse_response,
 };
 
 use wasmnet_app_kit::{to_std, to_wit};
@@ -257,35 +258,61 @@ async fn fetch(
             ],
         );
     }
-    if head.chunked {
-        return Err("chunked bodies are not supported".to_owned());
-    }
     conn.buf.drain(..head.head_len);
     let mut fnv = Fnv::default();
     let mut body = 0u64;
     let mut kept = Vec::new();
-    loop {
-        let want = head.content_length.map_or(u64::MAX, |n| n - body);
-        let take = (conn.buf.len() as u64).min(want) as usize;
-        fnv.update(&conn.buf[..take]);
-        if keep_body && kept.len() < MAX_HEAD {
-            kept.extend_from_slice(&conn.buf[..take.min(MAX_HEAD - kept.len())]);
-        }
-        conn.buf.drain(..take);
-        body += take as u64;
+    // A chunked body: decoded as it arrives, its bytes counted and hashed as any body's.
+    let mut decoder = head.chunked.then(chunked::Decoder::new);
+    while let Some(d) = decoder.as_mut() {
+        let fed = d
+            .feed(&conn.buf, &mut |data| {
+                fnv.update(data);
+                if keep_body && kept.len() < MAX_HEAD {
+                    kept.extend_from_slice(&data[..data.len().min(MAX_HEAD - kept.len())]);
+                }
+                body += data.len() as u64;
+            })
+            .map_err(|e| format!("bad chunked body: {e}"))?;
+        conn.buf.drain(..fed.used);
         if c.abort_after.is_some_and(|a| body >= a) {
             return Ok(Fetched::Abort { body });
         }
-        if head.content_length == Some(body) {
+        if fed.done {
             break;
         }
         if conn.eof {
-            if head.content_length.is_some() {
-                return Err(format!("the body ended after {body} bytes"));
-            }
-            break;
+            return Err(format!(
+                "the chunked body ended after {body} bytes, unfinished"
+            ));
         }
         conn.read(c).await;
+    }
+    // A body with a length, or one that ends with the connection.
+    if !head.chunked {
+        loop {
+            let want = head.content_length.map_or(u64::MAX, |n| n - body);
+            let take = (conn.buf.len() as u64).min(want) as usize;
+            fnv.update(&conn.buf[..take]);
+            if keep_body && kept.len() < MAX_HEAD {
+                kept.extend_from_slice(&conn.buf[..take.min(MAX_HEAD - kept.len())]);
+            }
+            conn.buf.drain(..take);
+            body += take as u64;
+            if c.abort_after.is_some_and(|a| body >= a) {
+                return Ok(Fetched::Abort { body });
+            }
+            if head.content_length == Some(body) {
+                break;
+            }
+            if conn.eof {
+                if head.content_length.is_some() {
+                    return Err(format!("the body ended after {body} bytes"));
+                }
+                break;
+            }
+            conn.read(c).await;
+        }
     }
     // The last byte arrived with the last read (a read pause after it does not count).
     let done = conn.read_at.max(t0) - t0;
