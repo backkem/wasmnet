@@ -368,6 +368,10 @@ fn names_come_from_the_hosts_lookup() {
 
 /// A loopback UDP echo on its own thread: it sends every datagram back to its sender and keeps
 /// each sender's address.
+///
+/// It reads without a timeout and is stopped by a datagram of its own. A read with a timeout
+/// loses datagrams on Windows: a datagram that arrives as a timed-out receive is given up is
+/// never read (Winsock's `SO_RCVTIMEO`: after a timeout the socket's state is indeterminate).
 struct Echo {
     addr: SocketAddr,
     peers: Arc<Mutex<Vec<SocketAddr>>>,
@@ -378,17 +382,19 @@ struct Echo {
 impl Echo {
     fn start() -> Echo {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(5)))
-            .expect("timeout");
         let addr = socket.local_addr().expect("address");
         let peers = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen, stopping) = (peers.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while !stopping.load(Ordering::SeqCst) {
-                if let Ok((n, from)) = socket.recv_from(&mut buf) {
+            loop {
+                let got = socket.recv_from(&mut buf);
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                // An error (an ICMP report of an earlier answer's peer gone) reads nothing.
+                if let Ok((n, from)) = got {
                     seen.lock().unwrap().push(from);
                     let _ = socket.send_to(&buf[..n], from);
                 }
@@ -410,10 +416,38 @@ impl Echo {
 impl Drop for Echo {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // The datagram that ends the echo's read.
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|s| s.send_to(b"stop", self.addr))
+            .expect("stop the echo");
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+/// The echo the UDP tests below rely on answers every datagram, wherever it falls against its
+/// reads: 700 datagrams from one loopback socket, each answered before the next, at gaps of 5 to
+/// 7 ms (past the 5 ms read timeout the echo once had, which lost one in a few hundred on
+/// Windows and failed the uplink's UDP tests now and then).
+#[test]
+fn the_echo_answers_every_datagram() {
+    let echo = Echo::start();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut buf = [0u8; 16];
+    for i in 0u32..700 {
+        std::thread::sleep(Duration::from_micros(5000 + u64::from(i % 5) * 500));
+        socket.send_to(&i.to_be_bytes(), echo.addr).expect("send");
+        let answer = socket.recv_from(&mut buf);
+        assert!(
+            matches!(answer, Ok((4, from)) if from == echo.addr && buf[..4] == i.to_be_bytes()),
+            "datagram {i}: {answer:?}"
+        );
+    }
+    assert_eq!(echo.peers().len(), 700);
 }
 
 #[test]
