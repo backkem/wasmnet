@@ -92,10 +92,12 @@ finish, park until the driver's next pass.
   a LISTEN socket of its port is free. A connect waits at most 75 s for the handshake. An
   established connection with bytes or its FIN unacknowledged that hears nothing from its peer
   for 5 minutes is aborted (RFC 9293's user timeout, section 3.8.3): `send` and `receive` end
-  with `connection-reset`. A connection with nothing in flight has no limit of the stack's own
-  (an event stream between events, a WebSocket at rest), unless the app turns keep-alive on,
-  and a reader whose window stays shut is heard through its answers to window probes. Every
-  connection has a congestion controller, Reno by default (below).
+  with `connection-reset`, where Linux would say timed out (smoltcp does not say why a
+  connection closed, and the stack keeps no time last heard of its own). A connection with
+  nothing in flight has no limit of the stack's own (an event stream between events, a
+  WebSocket at rest), unless the app turns keep-alive on, and a reader whose window stays shut
+  is heard through its answers to window probes. Every connection has a congestion controller,
+  Reno by default (below).
 - **ICMP echo** ([src/icmp.rs](../../components/netstack/src/icmp.rs)): Linux-style ping
   sockets. The stack picks each identifier from a rover that starts at an identifier drawn
   from the seeded `wasi:random`.
