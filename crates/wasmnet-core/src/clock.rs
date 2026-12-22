@@ -354,6 +354,30 @@ impl VirtualClock {
         s.wall_epoch + Duration::from_nanos(s.now)
     }
 
+    /// Moves the wall clock forward by `by`, virtual time untouched: from now on [`wall_now`]
+    /// reads `by` later (`docs/design/wall-step.md`). Returns the wall clock after the step. It
+    /// never goes back (`by` is unsigned). A step after which the wall clock would no longer fit
+    /// in `u64` nanoseconds since the Unix epoch (the year 2554), where a wall clock is read as
+    /// such, is refused and changes nothing.
+    ///
+    /// [`wall_now`]: Self::wall_now
+    pub fn step_wall(&self, by: Duration) -> Result<Duration, String> {
+        let mut s = self.state();
+        let wall = s
+            .wall_epoch
+            .checked_add(by)
+            .and_then(|epoch| Some((epoch, epoch.checked_add(Duration::from_nanos(s.now))?)))
+            .filter(|(_, wall)| u64::try_from(wall.as_nanos()).is_ok());
+        let Some((epoch, wall)) = wall else {
+            return Err(format!(
+                "a wall step of {} ms would take the wall clock past what u64 nanoseconds hold",
+                by.as_millis()
+            ));
+        };
+        s.wall_epoch = epoch;
+        Ok(wall)
+    }
+
     /// Number of queued events (timers, deliveries and poll deadlines).
     pub fn pending_events(&self) -> usize {
         self.state().queue.len()

@@ -915,3 +915,99 @@ fn a_wall_step_comes_before_every_input_and_timer_of_its_step() {
     assert_eq!(steps, ["1500000001 by-ms=3600000 wall-ms=1767229201500"]);
     assert_eq!(run().2, journal, "a rerun is the same");
 }
+
+/// A split network: each site keeps its own clock, adds the same step, and moves it at the same
+/// instant, so a device on either site reads the same wall clock.
+#[test]
+fn every_site_of_a_split_network_takes_the_same_wall_step() {
+    let hour = std::time::Duration::from_secs(3600);
+    let site = |local: &str| {
+        let fake = Fake::new();
+        let mut network = Network::new(&fake, 1);
+        for name in ["a", "b"] {
+            if name == local {
+                network.device(name, "tick=1000000000;wall").unwrap();
+            } else {
+                network.remote_device(name).unwrap();
+            }
+        }
+        network.run_until(1_500_000_000).unwrap();
+        let now = network.now();
+        add(
+            &mut network,
+            Op::wall_step(hour),
+            Placement::StartOf(now + 1),
+        );
+        network.run_until(2_500_000_000).unwrap();
+        (fake.log(), wall_steps(&network))
+    };
+    let (a, a_steps) = site("a");
+    let (b, b_steps) = site("b");
+    assert_eq!(
+        a,
+        [
+            "a@1000000000 tick 1000000000 wall=+1000",
+            "a@2000000000 tick 1000000000 wall=+3602000"
+        ]
+    );
+    assert_eq!(
+        b,
+        [
+            "b@1000000000 tick 1000000000 wall=+1000",
+            "b@2000000000 tick 1000000000 wall=+3602000"
+        ]
+    );
+    assert_eq!(a_steps, ["1500000001 by-ms=3600000 wall-ms=1767229201500"]);
+    assert_eq!(b_steps, a_steps);
+    // Placed before an event, the step is no timed op: a split network refuses it.
+    let fake = Fake::new();
+    let mut network = Network::new(&fake, 1);
+    network.device("a", "").unwrap();
+    network.remote_device("far").unwrap();
+    assert!(matches!(
+        network.add_op(
+            Op::wall_step(hour),
+            Placement::Before(EventKey::operator_at(5, 0))
+        ),
+        Err(Error::Refused(_))
+    ));
+}
+
+/// A step past what `u64` nanoseconds hold fails as an op, in words, and the wall clock is as it
+/// was; a step that fits after it is taken.
+#[test]
+fn a_wall_step_that_would_overflow_is_refused_and_changes_nothing() {
+    let fake = Fake::new();
+    let mut network = Network::new(&fake, 1);
+    network.device("a", "tick=1000000000;wall").unwrap();
+    let too_far = add(
+        &mut network,
+        Op::wall_step(std::time::Duration::from_secs(u64::MAX / 1_000_000_000)),
+        Placement::StartOf(500_000_000),
+    );
+    let fits = add(
+        &mut network,
+        Op::wall_step(std::time::Duration::from_secs(60)),
+        Placement::StartOf(1_500_000_000),
+    );
+    network.run_until(2_500_000_000).unwrap();
+    assert_eq!(
+        fake.log(),
+        [
+            "a@1000000000 tick 1000000000 wall=+1000",
+            "a@2000000000 tick 1000000000 wall=+62000"
+        ]
+    );
+    let states = network.op_states();
+    assert!(
+        matches!(&states[too_far], OpState::Failed { message, .. }
+            if message.contains("past what u64 nanoseconds hold")),
+        "{:?}",
+        states[too_far]
+    );
+    assert!(matches!(states[fits], OpState::Applied { .. }));
+    assert_eq!(
+        wall_steps(&network),
+        ["1500000000 by-ms=60000 wall-ms=1767225661500"]
+    );
+}

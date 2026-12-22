@@ -2339,6 +2339,18 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
                     .map_err(|e| e.to_string())?;
                 OpTarget::control(self, op, id, call.call());
             }
+            Op::WallStep { by } => {
+                let wall = self.clock.step_wall(by)?;
+                self.journal_event(
+                    WALL_STEP_DEVICE,
+                    at,
+                    "wall-stepped",
+                    vec![
+                        ("by-ms", by.as_millis().to_string()),
+                        ("wall-ms", wall.as_millis().to_string()),
+                    ],
+                );
+            }
             other => return Err(format!("not a network op: {other:?}")),
         }
         Ok(())
@@ -3295,12 +3307,6 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     ///
     /// Embedder surface, unstable (operator events).
     pub fn add_op(&mut self, op: Op, placement: Placement) -> Result<usize> {
-        // The design and a test that fails before it is built: `docs/design/wall-step.md`.
-        if let Op::WallStep { .. } = op {
-            return Err(Error::Refused(
-                "a wall step is not built yet (docs/design/wall-step.md)".to_owned(),
-            ));
-        }
         let elsewhere = if self.devices.iter().any(|d| d.remote) {
             let timed = matches!(placement, Placement::StartOf(_) | Placement::EndOf(_));
             match &op {
@@ -3314,6 +3320,8 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
                 Op::Inject { from, .. } if timed => self.devices[from.device.0].remote,
                 // Queued on every site: the site that has the device applies it.
                 Op::ExtensionAtNamed { .. } if timed => false,
+                // Queued on every site, and every site applies it: each keeps its own clock.
+                Op::WallStep { .. } if timed => false,
                 _ => {
                     return Err(Error::Refused(
                         "a split (multi-site) network takes only timed operator events at a \
@@ -3618,6 +3626,10 @@ impl Cable {
     }
 }
 
+/// The name the network journals its `wall-stepped` records under ([`Op::WallStep`]): the
+/// network's own, not a device's.
+pub const WALL_STEP_DEVICE: &str = "wasmnet";
+
 /// An operator event the sim core applies (`docs/design/event-order.md`).
 ///
 /// Build one with its constructor (`Op::wire`, `Op::stop_device`, ...) and set what it leaves
@@ -3766,7 +3778,8 @@ pub enum Op {
     /// reads `by` later from this op on (`docs/design/wall-step.md`). For an embedder whose
     /// virtual time follows a monotonic clock that stops while the machine sleeps, and whose
     /// wall clock must not fall behind for it. The epoch never goes back: `by` is unsigned.
-    /// Journalled as `wall-stepped` by the network.
+    /// Journalled as `wall-stepped` under [`WALL_STEP_DEVICE`]. A step past what `u64`
+    /// nanoseconds of wall clock hold fails, and changes nothing.
     #[non_exhaustive]
     WallStep { by: std::time::Duration },
 }
@@ -4132,6 +4145,7 @@ impl Op {
                 | Op::Extension(_)
                 | Op::ExtensionAt { .. }
                 | Op::ExtensionAtNamed { .. }
+                | Op::WallStep { .. }
         )
     }
 }

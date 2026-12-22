@@ -129,7 +129,7 @@ pub use memory::MemoryBudget;
 pub use network::{
     CREATOR_RANGE, Cable, Cascade, ComponentResolver, DeclaredPort, DeviceContext, DeviceId,
     DeviceInstance, DeviceOptions, DevicePhase, Instantiate, LinkId, LinkMut, Network, Op,
-    Placement, PortRef, Records, Runtime,
+    Placement, PortRef, Records, Runtime, WALL_STEP_DEVICE,
 };
 pub use output::{CAPTURE_LIMIT, OutputCapture};
 pub use reconfigure::{RECONFIGURE_EXPORT, ReconfigureCall, Refusal};
