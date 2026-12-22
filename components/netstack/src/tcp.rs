@@ -44,7 +44,10 @@
 //!   orderly end, CLOSED without one is a reset (an RST, or a timeout).
 //! * A dropped resource whose connection is still open closes it (FIN, if not sent yet), keeps
 //!   discarding what arrives, and leaves the smoltcp socket as an *orphan* until it is CLOSED
-//!   (after TIME-WAIT), or at most [`ORPHAN_LIMIT_NS`].
+//!   (after TIME-WAIT), or at most [`ORPHAN_LIMIT_NS`]. An orphan keeps its buffers, so a device
+//!   that closes connections first holds about their two buffers (128 KiB by default) for each
+//!   connection in its 10 s of TIME-WAIT: about 1.25 MB more linear memory per connection a
+//!   second, reused once let go (`wasmnet-host`'s test `accept_memory`).
 //! * Keep-alive maps onto smoltcp's single keep-alive interval plus its timeout: probes start
 //!   after `keep-alive-idle-time` of silence, and the connection is dropped after
 //!   `idle + interval * count` without a sign of life (an approximation of Linux's
