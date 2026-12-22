@@ -3295,6 +3295,12 @@ impl<'r, R: Runtime + ?Sized> Network<'r, R> {
     ///
     /// Embedder surface, unstable (operator events).
     pub fn add_op(&mut self, op: Op, placement: Placement) -> Result<usize> {
+        // The design and a test that fails before it is built: `docs/design/wall-step.md`.
+        if let Op::WallStep { .. } = op {
+            return Err(Error::Refused(
+                "a wall step is not built yet (docs/design/wall-step.md)".to_owned(),
+            ));
+        }
         let elsewhere = if self.devices.iter().any(|d| d.remote) {
             let timed = matches!(placement, Placement::StartOf(_) | Placement::EndOf(_));
             match &op {
@@ -3756,6 +3762,13 @@ pub enum Op {
     /// device ([`Network::add_op`]).
     #[non_exhaustive]
     ExtensionAtNamed { device: String, op: ExtensionOp },
+    /// Moves the wall clock forward by `by`, virtual time untouched: every device's wall clock
+    /// reads `by` later from this op on (`docs/design/wall-step.md`). For an embedder whose
+    /// virtual time follows a monotonic clock that stops while the machine sleeps, and whose
+    /// wall clock must not fall behind for it. The epoch never goes back: `by` is unsigned.
+    /// Journalled as `wall-stepped` by the network.
+    #[non_exhaustive]
+    WallStep { by: std::time::Duration },
 }
 
 /// Constructors, one per variant with fields, taking what the op cannot do without; the rest
@@ -3932,6 +3945,11 @@ impl Op {
             device: device.into(),
             bytes: bytes.into(),
         }
+    }
+
+    /// [`Op::WallStep`].
+    pub fn wall_step(by: std::time::Duration) -> Self {
+        Op::WallStep { by }
     }
 
     /// [`Op::ControlNamed`].

@@ -14,7 +14,8 @@ use crate::{Fault, Record};
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// A runtime whose component is a spec: `tick=10,15` (a timer per period, rearmed after each
-/// tick), `tx` (each tick transmits a frame on port 0), `trap=N` (the N-th tick traps). Every
+/// tick), `tx` (each tick transmits a frame on port 0), `trap=N` (the N-th tick traps), `wall`
+/// (each line ends with the wall clock it read, ms past the default epoch: ` wall=+<ms>`). Every
 /// device has ports 0 and 1, answers `counters` and takes device commands (refusing them).
 struct Fake {
     log: Log,
@@ -37,12 +38,13 @@ impl Runtime for Fake {
 
     fn instantiate(&self, ctx: DeviceContext, component: &str) -> Result<DeviceInstance> {
         let mut periods = Vec::new();
-        let (mut tx, mut trap) = (false, None);
+        let (mut tx, mut trap, mut wall) = (false, None, false);
         for part in component.split(';').filter(|p| !p.is_empty()) {
             match part.split_once('=') {
                 Some(("tick", ps)) => periods = ps.split(',').map(|p| p.parse().unwrap()).collect(),
                 Some(("trap", n)) => trap = Some(n.parse::<u32>().unwrap()),
                 None if part == "tx" => tx = true,
+                None if part == "wall" => wall = true,
                 _ => panic!("bad spec {part}"),
             }
         }
@@ -60,7 +62,19 @@ impl Runtime for Fake {
         let mut ticks = 0;
         let actor = Box::pin(poll_fn(move |cx| {
             let now = clock.now();
-            let say = |what: String| log.lock().unwrap().push(format!("{name}@{now} {what}"));
+            let read = wall.then(|| {
+                let ms = clock
+                    .wall_now()
+                    .saturating_sub(crate::DEFAULT_WALL_EPOCH)
+                    .as_millis();
+                format!(" wall=+{ms}")
+            });
+            let read = read.unwrap_or_default();
+            let say = |what: String| {
+                log.lock()
+                    .unwrap()
+                    .push(format!("{name}@{now} {what}{read}"))
+            };
             while let Some(command) = inbox.poll_pop(cx) {
                 match command {
                     Command::Receive { port, .. } => say(format!("rx p{port}")),
@@ -844,4 +858,60 @@ fn keeping_every_record_an_applied_op_leaves_only_its_state() {
     ] {
         assert_eq!(first[name], last[name], "{name}");
     }
+}
+
+/// The network's `wall-stepped` records, as `<at> by-ms=<ms> wall-ms=<the wall clock after it, ms since the Unix epoch>`.
+fn wall_steps(network: &Network<'_, Fake>) -> Vec<String> {
+    network
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e.record {
+            Record::Event { kind, fields } if kind == "wall-stepped" => {
+                let fields: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                Some(format!("{} {}", e.at, fields.join(" ")))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An embedder whose virtual time stopped while its machine slept (`docs/design/wall-step.md`):
+/// it wakes at 1.6 s of virtual time with a line already waiting for the device and its wall
+/// clock an hour behind. It moves the wall clock before it hands the device anything of the step,
+/// at the instant after the network's now, so the waiting line, though placed first, and every
+/// timer due later read the wall clock moved; virtual time is untouched.
+#[test]
+fn a_wall_step_comes_before_every_input_and_timer_of_its_step() {
+    let hour = std::time::Duration::from_secs(3600);
+    let run = || {
+        let fake = Fake::new();
+        let mut network = Network::new(&fake, 1);
+        network.device("a", "tick=1000000000;wall").unwrap();
+        network.run_until(1_500_000_000).unwrap();
+        // Waking: the line was read first, then the clocks compared.
+        add(
+            &mut network,
+            Op::stdin_named("a", b"ask".to_vec()),
+            Placement::StartOf(1_600_000_000),
+        );
+        let now = network.now();
+        add(
+            &mut network,
+            Op::wall_step(hour),
+            Placement::StartOf(now + 1),
+        );
+        network.run_until(2_500_000_000).unwrap();
+        (fake.log(), wall_steps(&network), network.journal())
+    };
+    let (log, steps, journal) = run();
+    assert_eq!(
+        log,
+        [
+            "a@1000000000 tick 1000000000 wall=+1000",
+            "a@1600000000 stdin ask wall=+3601600",
+            "a@2000000000 tick 1000000000 wall=+3602000",
+        ]
+    );
+    assert_eq!(steps, ["1500000001 by-ms=3600000 wall-ms=1767229201500"]);
+    assert_eq!(run().2, journal, "a rerun is the same");
 }
