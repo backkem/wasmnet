@@ -1034,6 +1034,40 @@ fn abort_sends_one_rst_and_both_ends_see_a_reset() {
     );
 }
 
+/// A client that shut its side with its request, then reset the connection while the server's
+/// answer and FIN were on their way: the server's socket is closed with the answer never
+/// acknowledged, and its `send` fails with a reset, after the client's FIN as before it. It is
+/// never left waiting for an acknowledgement that cannot come.
+#[test]
+fn a_reset_after_the_peer_s_fin_fails_a_send_still_in_flight() {
+    let mut sim = two(&[], 9);
+    let l = listen(&mut sim, 0, 2);
+    let cl = connect(&mut sim, 1, "10.0.0.1:80");
+    sim.run(MS);
+    sim.now = MS;
+    established(&mut sim, 1, cl);
+    let sv = accept(&mut sim, 0, l);
+    sim.tcp(1).0.start_send(cl).unwrap();
+    write(&mut sim, 1, cl, b"GET / HTTP/1.1\r\n\r\n", true);
+    sim.run(2 * MS);
+    sim.now = 2 * MS;
+    sim.tcp(0).0.start_recv(sv).unwrap();
+    let (_, end) = drain(&mut sim, 0, sv);
+    assert_eq!(end, Some(Ok(())), "the client's FIN came");
+    // The client goes at the very instant the server answers: its RST crosses the answer.
+    let (t, net) = sim.tcp(1);
+    t.abort(cl, net.sockets);
+    sim.kick(1);
+    sim.tcp(0).0.start_send(sv).unwrap();
+    write(&mut sim, 0, sv, b"HTTP/1.1 200 OK\r\n\r\n", true);
+    sim.run(5 * MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(
+        t.send_flushed(sv, net.sockets),
+        Some(Err(SockError::ConnectionReset))
+    );
+}
+
 #[test]
 fn a_small_receive_buffer_is_the_window_and_fills_up() {
     let mut sim = two(&[], 5);

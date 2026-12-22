@@ -895,6 +895,10 @@ impl TcpSockets {
             Some(Err(SockError::ConnectionReset))
         } else if sock.send_queue() == 0 {
             Some(Ok(()))
+        } else if sock.state() == State::Closed {
+            // Closed with bytes not acknowledged: reset after the peer's FIN (which `is_reset`
+            // does not count), or timed out. They will never be.
+            Some(Err(SockError::ConnectionReset))
         } else {
             None
         }
