@@ -45,6 +45,19 @@ pub const TCP_BUFFER: usize = 64 * 1024;
 /// `first`-mode trace sets stop growing here.
 const TRACE_CAP: usize = 4096;
 
+/// A flow's socket. It acknowledges at once, never after smoltcp's delayed-ACK time: a flow goes
+/// as soon as its socket reaches TIME-WAIT and the host is done, and an ACK still owed then (to a
+/// last segment with the FIN) would never leave, the inside's socket waiting for it for ever.
+fn flow_socket() -> tcp::Socket<'static> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+    );
+    socket.set_congestion_control(tcp::CongestionControl::Reno);
+    socket.set_ack_delay(None);
+    socket
+}
+
 /// What the host is asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -714,11 +727,7 @@ impl Uplink {
             return None;
         };
         let local = SocketAddr::new(own, port);
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-        );
-        socket.set_congestion_control(tcp::CongestionControl::Reno);
+        let mut socket = flow_socket();
         socket.set_timeout(Some(smoltcp::time::Duration::from_micros(
             FORWARD_CONNECT_NS / 1_000,
         )));
@@ -807,11 +816,7 @@ impl Uplink {
         let (src, dst, host) = (f.src, f.dst, f.host);
         match result {
             Ok(()) => {
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                );
-                socket.set_congestion_control(tcp::CongestionControl::Reno);
+                let mut socket = flow_socket();
                 // A listener on the flow's destination takes the held SYN, at once, before any
                 // other listener on that destination exists.
                 let endpoint = IpListenEndpoint {

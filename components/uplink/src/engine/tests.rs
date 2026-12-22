@@ -798,6 +798,52 @@ fn a_forwarded_connection_is_opened_inside_and_carried_through_a_half_close() {
     assert!(counters.contains(&("uplink-forward-accepted".to_owned(), 1)));
 }
 
+/// An inside server whose whole answer and FIN go in one segment, after the client shut its
+/// side: the uplink acknowledges them before its flow goes, at once or within smoltcp's delayed
+/// ACK, however soon the host is done. Unacknowledged, the server would wait in LAST-ACK and
+/// resend into a flow the uplink no longer knows, its socket never let go.
+#[test]
+fn the_inside_s_last_segment_is_acknowledged_before_the_flow_goes() {
+    let mut n = forwarding(&[]);
+    let srv = server(&mut n, 80);
+    let flow = n.up.accepted(n.now, 0, sa(PEER)).expect("a flow");
+    n.settle(1);
+    n.settle(1);
+    n.up.host_bytes(flow, b"GET / HTTP/1.1\r\n\r\n");
+    n.up.host_end(flow, false);
+    n.settle(1);
+    n.settle(1);
+    let mut got = [0u8; 64];
+    let _ = n.sock(srv).recv_slice(&mut got).unwrap();
+    n.sock(srv).send_slice(b"hello").unwrap();
+    n.sock(srv).close();
+    // The answer and the FIN leave together and reach the uplink at this instant.
+    n.side.poll(instant(n.now), &mut n.phy, &mut n.sockets);
+    for f in std::mem::take(&mut n.phy.tx) {
+        n.up.receive(n.now, f);
+    }
+    let acks = n.up.poll(n.now);
+    n.phy.rx.extend(acks);
+    // The glue hands the answer to the host and is done with it at once.
+    assert_eq!(
+        n.up.inside_step(flow, 100),
+        InsideStep::Data(b"hello".to_vec())
+    );
+    assert_eq!(n.up.inside_step(flow, 100), InsideStep::End);
+    n.up.host_done(flow);
+    for _ in 0..5 {
+        n.settle(1_000);
+    }
+    assert_eq!(n.up.flow_count(), 0);
+    let srv = n.sock(srv);
+    assert_eq!(srv.send_queue(), 0, "the answer was acknowledged");
+    assert!(
+        matches!(srv.state(), tcp::State::Closed | tcp::State::TimeWait),
+        "the server is done, not {}",
+        srv.state()
+    );
+}
+
 #[test]
 fn two_forwarded_connections_at_once_each_from_a_port_of_its_own() {
     let mut n = forwarding(&[]);
