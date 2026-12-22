@@ -1068,6 +1068,222 @@ fn a_reset_after_the_peer_s_fin_fails_a_send_still_in_flight() {
     );
 }
 
+// ---- The user timeout (RFC 9293, section 3.8.3) ----
+
+const MINUTE: u64 = 60_000 * MS;
+
+/// A connection from node 1 to node 0 on which a request and an answer crossed and were
+/// acknowledged, both ends reading and writing: `(server, client)`. `gone`, once set, loses every
+/// TCP segment from then on: the peer vanished behind a router, which still answers ARP.
+fn a_quiet_connection(seed: u64) -> (Sim, u32, u32, std::rc::Rc<std::cell::Cell<bool>>) {
+    let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut sim = two(&[], seed);
+    let lost = gone.clone();
+    sim.lose = Some(Box::new(move |_, f: &[u8]| {
+        lost.get() && f.get(12..14) == Some(&[8, 0]) && f.get(23) == Some(&6)
+    }));
+    let l = listen(&mut sim, 0, 2);
+    let cl = connect(&mut sim, 1, "10.0.0.1:80");
+    sim.run(MS);
+    sim.now = MS;
+    established(&mut sim, 1, cl);
+    let sv = accept(&mut sim, 0, l);
+    for (i, s) in [(0, sv), (1, cl)] {
+        let (t, _) = sim.tcp(i);
+        t.start_send(s).unwrap();
+        t.start_recv(s).unwrap();
+    }
+    write(&mut sim, 1, cl, b"GET /events HTTP/1.1\r\n\r\n", false);
+    let until = sim.now + 50 * MS;
+    sim.run(until);
+    assert_eq!(drain(&mut sim, 0, sv).0, b"GET /events HTTP/1.1\r\n\r\n");
+    write(&mut sim, 0, sv, b"HTTP/1.1 200 OK\r\n\r\n", false);
+    let until = sim.now + 50 * MS;
+    sim.run(until);
+    assert_eq!(drain(&mut sim, 1, cl).0, b"HTTP/1.1 200 OK\r\n\r\n");
+    for (i, s) in [(0, sv), (1, cl)] {
+        let (t, net) = sim.tcp(i);
+        assert_eq!(t.send_flushed(s, net.sockets), Some(Ok(())), "node {i}");
+    }
+    (sim, sv, cl, gone)
+}
+
+/// Jumps the clock to `at` with nothing queued before it, as an idle driver sleeps.
+fn idle_until(sim: &mut Sim, at: u64) {
+    sim.run(at);
+    assert!(sim.now <= at);
+    sim.now = at;
+}
+
+/// The peer vanished in the middle of an answer: the bytes are never acknowledged, and the
+/// connection is given up 5 minutes after they first left, never before. `send` fails, and so
+/// does `receive`.
+#[test]
+fn a_peer_gone_with_bytes_in_flight_is_given_up_after_the_user_timeout() {
+    let (mut sim, sv, _cl, gone) = a_quiet_connection(21);
+    gone.set(true);
+    let sent = sim.now;
+    write(&mut sim, 0, sv, b"data: one\n\n", false);
+    sim.run(sent + crate::tcp::USER_TIMEOUT_NS - MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(
+        t.send_flushed(sv, net.sockets),
+        None,
+        "still retransmitting"
+    );
+    assert_eq!(t.recv_step(sv, net.sockets), None);
+    sim.run(sent + crate::tcp::USER_TIMEOUT_NS + MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(
+        t.send_flushed(sv, net.sockets),
+        Some(Err(SockError::ConnectionReset))
+    );
+    assert_eq!(
+        t.recv_step(sv, net.sockets),
+        Some(RecvStep::End(Err(SockError::ConnectionReset)))
+    );
+}
+
+/// The same with the peer gone off the link, ARP unanswered too: smoltcp sends nothing while its
+/// neighbour is unresolved, but tries again each second, so the connection is given up within a
+/// second of the user timeout.
+#[test]
+fn a_peer_gone_off_the_link_is_given_up_after_the_user_timeout() {
+    let (mut sim, sv, _cl, _gone) = a_quiet_connection(26);
+    sim.lose = Some(Box::new(|_, _| true));
+    let sent = sim.now;
+    write(&mut sim, 0, sv, b"data: one\n\n", false);
+    sim.run(sent + crate::tcp::USER_TIMEOUT_NS - MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(t.send_flushed(sv, net.sockets), None);
+    sim.run(sent + crate::tcp::USER_TIMEOUT_NS + 1_001 * MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(
+        t.send_flushed(sv, net.sockets),
+        Some(Err(SockError::ConnectionReset))
+    );
+}
+
+/// The same with only our FIN in flight, after the connection was idle for longer than the user
+/// timeout: the FIN goes (no reset for the silence before it), and the connection is given up 5
+/// minutes after it, never acknowledged.
+#[test]
+fn a_peer_gone_with_our_fin_in_flight_is_given_up_after_the_user_timeout() {
+    let (mut sim, sv, _cl, gone) = a_quiet_connection(22);
+    gone.set(true);
+    let closed = sim.now + 10 * MINUTE;
+    idle_until(&mut sim, closed);
+    write(&mut sim, 0, sv, b"", true);
+    let fins = |sim: &Sim| {
+        sim.tcp_segments()
+            .iter()
+            .filter(|s| s.1 == 0 && s.0 >= closed && s.2 & FIN != 0)
+            .count()
+    };
+    sim.run(closed + 5 * MS);
+    assert_eq!(fins(&sim), 1, "the FIN left at once (after ARP)");
+    sim.run(closed + crate::tcp::USER_TIMEOUT_NS - MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(t.recv_step(sv, net.sockets), None, "still open");
+    assert!(fins(&sim) > 1, "the FIN went again");
+    sim.run(closed + crate::tcp::USER_TIMEOUT_NS + MS);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(
+        t.recv_step(sv, net.sockets),
+        Some(RecvStep::End(Err(SockError::ConnectionReset)))
+    );
+}
+
+/// An event stream between events, a WebSocket at rest: nothing in flight, and the peer gone
+/// without a word. The user timeout never cuts it (only keep-alive, if the app asks for it).
+#[test]
+fn an_idle_connection_is_never_cut_by_the_user_timeout() {
+    let (mut sim, sv, cl, gone) = a_quiet_connection(23);
+    gone.set(true);
+    let at = sim.now + 60 * MINUTE;
+    idle_until(&mut sim, at);
+    sim.kick(0);
+    sim.kick(1);
+    for (i, s) in [(0, sv), (1, cl)] {
+        let (t, net) = sim.tcp(i);
+        assert_eq!(t.send_check(s, net.sockets), None, "node {i}");
+        assert_eq!(t.recv_step(s, net.sockets), None, "node {i}");
+    }
+    assert!(sim.tcp_segments().iter().all(|s| s.2 & RST == 0));
+}
+
+/// Idle for twice the user timeout, then an event and then the end: both answered as on a fresh
+/// connection. The silence before the bytes left does not count against them.
+#[test]
+fn idle_for_ten_minutes_then_a_send_and_a_close_go_through() {
+    let (mut sim, sv, cl, _gone) = a_quiet_connection(24);
+    let at = sim.now + 10 * MINUTE;
+    idle_until(&mut sim, at);
+    write(&mut sim, 0, sv, b"data: two\n\n", false);
+    let until = sim.now + 50 * MS;
+    sim.run(until);
+    assert_eq!(drain(&mut sim, 1, cl).0, b"data: two\n\n");
+    let (t, net) = sim.tcp(0);
+    assert_eq!(t.send_flushed(sv, net.sockets), Some(Ok(())));
+    let at = sim.now + 10 * MINUTE;
+    idle_until(&mut sim, at);
+    write(&mut sim, 0, sv, b"", true);
+    let until = sim.now + 50 * MS;
+    sim.run(until);
+    assert_eq!(drain(&mut sim, 1, cl), (Vec::new(), Some(Ok(()))));
+    write(&mut sim, 1, cl, b"", true);
+    let until = sim.now + 50 * MS;
+    sim.run(until);
+    assert_eq!(drain(&mut sim, 0, sv), (Vec::new(), Some(Ok(()))));
+    assert!(sim.tcp_segments().iter().all(|s| s.2 & RST == 0), "no RST");
+}
+
+/// A slow reader: its window stays shut for 10 minutes with the server's bytes waiting, and it
+/// answers every window probe. It is heard, so it is never cut; once it reads, every byte arrives.
+#[test]
+fn a_slow_reader_that_answers_window_probes_is_never_cut() {
+    let mut sim = two(&[], 25);
+    let l = listen(&mut sim, 0, 2);
+    let now = sim.now;
+    let (t, mut net) = sim.tcp(1);
+    let cl = t.create(Family::Ipv4);
+    t.set_buffer_size(cl, true, 2048).unwrap();
+    t.connect(cl, sa("10.0.0.1:80"), now, &mut net).unwrap();
+    sim.kick(1);
+    sim.run(MS);
+    sim.now = MS;
+    established(&mut sim, 1, cl);
+    let sv = accept(&mut sim, 0, l);
+    sim.tcp(0).0.start_send(sv).unwrap();
+    write(&mut sim, 0, sv, &[7u8; 10_000], false);
+    let start = sim.now;
+    sim.run(start + 10 * MINUTE);
+    let probes = sim
+        .tcp_segments()
+        .iter()
+        .filter(|s| s.1 == 0 && s.0 > start + crate::tcp::USER_TIMEOUT_NS)
+        .count();
+    assert!(probes > 0, "window probes after 5 minutes");
+    let (t, net) = sim.tcp(0);
+    assert_eq!(t.send_check(sv, net.sockets), None, "not cut");
+    assert_eq!(t.send_flushed(sv, net.sockets), None);
+    sim.now = start + 10 * MINUTE;
+    sim.tcp(1).0.start_recv(cl).unwrap();
+    let mut got = 0;
+    for _ in 0..100 {
+        got += drain(&mut sim, 1, cl).0.len();
+        let until = sim.now + 20 * MS;
+        sim.run(until);
+        if got == 10_000 {
+            break;
+        }
+    }
+    assert_eq!(got, 10_000);
+    let (t, net) = sim.tcp(0);
+    assert_eq!(t.send_flushed(sv, net.sockets), Some(Ok(())));
+    assert!(sim.tcp_segments().iter().all(|s| s.2 & RST == 0), "no RST");
+}
+
 #[test]
 fn a_small_receive_buffer_is_the_window_and_fills_up() {
     let mut sim = two(&[], 5);

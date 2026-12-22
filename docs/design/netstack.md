@@ -89,7 +89,12 @@ finish, park until the driver's next pass.
   then 2 s, 4 s, ...) and gets in once the app has accepted; a SYN to a port without a listener
   of its family and address still draws the RST, so that connect is refused at once. The
   stack decides before smoltcp sees the frame: a SYN stays when a socket has its connection or
-  a LISTEN socket of its port is free. A connect waits at most 75 s for the handshake. Every
+  a LISTEN socket of its port is free. A connect waits at most 75 s for the handshake. An
+  established connection with bytes or its FIN unacknowledged that hears nothing from its peer
+  for 5 minutes is aborted (RFC 9293's user timeout, section 3.8.3): `send` and `receive` end
+  with `connection-reset`. A connection with nothing in flight has no limit of the stack's own
+  (an event stream between events, a WebSocket at rest), unless the app turns keep-alive on,
+  and a reader whose window stays shut is heard through its answers to window probes. Every
   connection has a congestion controller, Reno by default (below).
 - **ICMP echo** ([src/icmp.rs](../../components/netstack/src/icmp.rs)): Linux-style ping
   sockets. The stack picks each identifier from a rover that starts at an identifier drawn

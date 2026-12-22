@@ -52,6 +52,13 @@
 //!   after `keep-alive-idle-time` of silence, and the connection is dropped after
 //!   `idle + interval * count` without a sign of life (an approximation of Linux's
 //!   `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`).
+//! * **The user timeout** (RFC 9293, sections 3.8.3 and 3.9.1): while bytes or our FIN are
+//!   unacknowledged, a connection that hears nothing from its peer for [`USER_TIMEOUT_NS`] is
+//!   aborted, and the app's `send` and `receive` end with `connection-reset`. It is smoltcp's
+//!   timeout, armed after every poll while something is in flight and disarmed (back to the
+//!   keep-alive's, if any) when nothing is: an idle connection is never cut by it, and a slow
+//!   reader that answers window probes is heard. Without it a peer gone in the middle of an
+//!   answer would hold the connection for ever.
 //! * Buffer sizes are clamped to [[`MIN_BUFFER`], [`MAX_BUFFER`]] and take effect at
 //!   `connect`/`listen` (smoltcp cannot resize a socket's buffers). The receive buffer is the
 //!   advertised window, so a small one makes backpressure visible on the wire.
@@ -99,6 +106,9 @@ pub const MAX_RTO_MIN_NS: u64 = 60_000_000_000;
 pub const CONNECT_TIMEOUT_NS: u64 = 75_000_000_000;
 /// The longest a dropped socket's connection may linger before it is aborted.
 pub const ORPHAN_LIMIT_NS: u64 = 120_000_000_000;
+/// The user timeout: how long a connection with bytes or a FIN unacknowledged may hear nothing
+/// from its peer before it is aborted. RFC 9293's 5 minutes (section 3.8.3, `USER_TIMEOUT`).
+pub const USER_TIMEOUT_NS: u64 = 300_000_000_000;
 /// The most bytes one [`TcpSockets::recv_step`] hands to the receive pump.
 pub const RECV_CHUNK: usize = 65_536;
 /// The smallest path MTU an ICMPv4 "fragmentation needed" can teach (Linux's `min_pmtu`).
@@ -284,6 +294,18 @@ impl Options {
                 ),
             )
         })
+    }
+
+    /// smoltcp's timeout for an established connection now: with bytes or our FIN in flight the
+    /// user timeout ([`USER_TIMEOUT_NS`]), or the keep-alive's if that is shorter; otherwise
+    /// the keep-alive's alone.
+    fn timeout(&self, in_flight: bool) -> Option<Duration> {
+        let idle = self.established_timeout();
+        if !in_flight {
+            return idle;
+        }
+        let user = smol_duration(USER_TIMEOUT_NS);
+        Some(idle.map_or(user, |idle| idle.min(user)))
     }
 
     /// Applies the options that may change at any time (Nagle, hop limit, keep-alive).
@@ -1711,6 +1733,13 @@ impl TcpSockets {
                     if fin_state(sock.state()) {
                         conn.fin_seen = true;
                     }
+                    // The user timeout while bytes or our FIN are unacknowledged, none else.
+                    let in_flight = sock.send_queue() > 0
+                        || matches!(
+                            sock.state(),
+                            State::FinWait1 | State::Closing | State::LastAck
+                        );
+                    sock.set_timeout(opts.timeout(in_flight));
                     if conn.rd_shut {
                         let n = discard(sock);
                         counters.rx_discarded += n;
