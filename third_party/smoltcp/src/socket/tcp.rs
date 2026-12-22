@@ -1198,6 +1198,13 @@ impl<'a> Socket<'a> {
     /// connection; only the remote end can close it. If you no longer wish to receive any
     /// data and would like to reuse the socket right away, use [abort](#method.abort).
     pub fn close(&mut self) {
+        // The FIN counts as data for the timeout, as in `send_impl`: if nothing was in flight, the
+        // connection may have been idle for a long time and remote_last_ts be far in the past, and
+        // dispatch() would abort it as timed out at once instead of sending the FIN.
+        if matches!(self.state, State::Established | State::CloseWait) && self.tx_buffer.is_empty()
+        {
+            self.remote_last_ts = None;
+        }
         match self.state {
             // In the LISTEN state there is no established connection.
             State::Listen => self.set_state(State::Closed),
@@ -9229,6 +9236,64 @@ mod test {
             ..RECV_TEMPL
         }));
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_close_after_idle_counts_the_timeout_from_the_fin() {
+        let mut s = socket_established();
+        s.set_timeout(Some(Duration::from_millis(1000)));
+        // Last heard from the peer at 100; nothing in flight since.
+        s.remote_last_ts = Some(Instant::from_millis(100));
+        s.close();
+        assert_eq!(s.state, State::FinWait1);
+        // The FIN goes, not a reset for a silence that began before anything was in flight.
+        recv!(s, time 5000, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.state, State::FinWait1);
+        // The timeout counts from the FIN: unacknowledged, the connection goes at 6000.
+        recv!(s, time 6000, Ok(TcpRepr {
+            control:    TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1 + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_close_in_close_wait_after_idle_counts_the_timeout_from_the_fin() {
+        let mut s = socket_close_wait();
+        s.set_timeout(Some(Duration::from_millis(1000)));
+        s.remote_last_ts = Some(Instant::from_millis(100));
+        s.close();
+        assert_eq!(s.state, State::LastAck);
+        recv!(s, time 5000, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.state, State::LastAck);
+    }
+
+    #[test]
+    fn test_close_with_data_queued_keeps_the_timeout() {
+        let mut s = socket_established();
+        s.set_timeout(Some(Duration::from_millis(1000)));
+        s.send_slice(b"abc").unwrap();
+        recv!(s, time 100, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+        // Data in flight since 100: closing does not restart the count.
+        s.close();
+        assert_eq!(s.remote_last_ts, Some(Instant::from_millis(100)));
     }
 
     #[test]

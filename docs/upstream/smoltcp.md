@@ -1,6 +1,6 @@
 # smoltcp: issues found while building wasmnet
 
-Pinned version: **smoltcp =0.14.0** (`Medium::Ethernet`, features as in `components/netstack/Cargo.toml`), **vendored with seven patches** (`third_party/smoltcp`, `[patch.crates-io]`; #2, #28, #31, #32, #34, #35 and #36 below). This is a running list of upstream bugs, spec deviations and API gaps that we hit, with the part of wasmnet where each was found and how we work around it today. Keep it current. When something gets filed upstream, add the link. When a fix lands, note the version and remove our workaround.
+Pinned version: **smoltcp =0.14.0** (`Medium::Ethernet`, features as in `components/netstack/Cargo.toml`), **vendored with eight patches** (`third_party/smoltcp`, `[patch.crates-io]`; #2, #28, #31, #32, #34, #35, #36 and #37 below). This is a running list of upstream bugs, spec deviations and API gaps that we hit, with the part of wasmnet where each was found and how we work around it today. Keep it current. When something gets filed upstream, add the link. When a fix lands, note the version and remove our workaround.
 
 These are our own notes from building one stack on smoltcp. Unless the last column says so, an
 entry has not been reported upstream yet, and some may turn out to be our misreading: check
@@ -47,6 +47,7 @@ Legend: **bug**: violates an RFC or is clearly wrong. **gap**: missing behaviour
 | 35 | gap | **No path MTU discovery, and no way to lower a connection's send MSS after the handshake.** smoltcp ignores ICMP "fragmentation needed" and "packet too big" (#4), and a socket's segment size is fixed by the interface MTU and the peer's MSS option. Over a path with a smaller MTU than both ends, every full-size segment is dropped by the router before the narrow link and resent unchanged on every timeout: the transfer stalls after the handshake. | the netstack between two routers joined by a 1280-byte link (`crates/wasmnet-host/tests/path_mtu.rs`) | **Our sixth vendored patch** (`smoltcp-0006-path-mtu-lowered.patch`, [below](#upstream-ready-patch-path-mtu-lowered-35)): `Socket::path_mtu_lowered(seq, mss)` lowers the send MSS when `seq` lies in the send window and resends the data in flight at once in the new size; the netstack validates the ICMP error and calls it (`TcpSockets::path_mtu`). | patch ready, not filed |
 | 36 | gap | **The retransmission timeout's bounds are fixed.** The minimum (`RTTE_MIN_RTO`, 1 s: RFC 6298's SHOULD) and the least margin over the smoothed RTT (`RTTE_MIN_MARGIN`, 5 ms: RFC 6298's clock granularity G) are constants. Linux uses 200 ms for both (`TCP_RTO_MIN`, which bounds the variation term: its timeout is at least `SRTT + 200 ms`). With the 1 s floor a loss that duplicate ACKs cannot reveal costs at least 1 s even on a LAN; lowering only the floor leaves a 5 ms margin, and on a steady path where `RTTVAR` decays to its rounding floor of 3 ms the timeout sits 12 ms above the round trip, so a slightly later ACK (a peer's delayed ACK of up to 200 ms on Linux) causes a spurious retransmission. | TCP over lossy links and small queues (`crates/wasmnet-host/tests/congestion.rs`) | **Our seventh vendored patch** (`smoltcp-0007-settable-rto-bounds.patch`, [below](#upstream-ready-patch-settable-rto-bounds-36)): `Socket::set_rto_min` and `Socket::set_rto_min_margin` (defaults unchanged, 1 s and 5 ms); the netstack sets both to `tcp.rto-min`, 200 ms by default. | patch ready, not filed |
 
+| 37 | bug | **Closing an idle connection that has a timeout aborts it at once.** The timeout (`set_timeout`) counts from the last segment heard (`remote_last_ts`); `send` clears that time when the transmit buffer goes from empty to not empty, so a connection idle for longer than its timeout starts counting from its first new byte. `close` did not: an idle connection closed with nothing queued kept the old time, and `dispatch` found it timed out and sent an RST in place of the FIN. | the netstack's user timeout (RFC 9293 §3.8.3: a connection with bytes or its FIN unacknowledged and nothing heard for 5 minutes is aborted), which arms smoltcp's timeout only while something is in flight: an event stream idle for 10 minutes and then closed | **Fixed in our vendored smoltcp** (`smoltcp-0008-a-fin-restarts-the-timeout.patch`, [below](#upstream-ready-patch-a-fin-restarts-the-timeout-37)): `close` in ESTABLISHED or CLOSE-WAIT with an empty transmit buffer clears `remote_last_ts`, as `send` does; the FIN is data for the timer. | patch ready, not filed |
 
 ## Plan
 - ~~Fix #2~~: done (vendored patch). Open the upstream PR below, and drop `third_party/smoltcp` once a release has it.
@@ -55,6 +56,7 @@ Legend: **bug**: violates an RFC or is clearly wrong. **gap**: missing behaviour
 - ~~Fix #34~~: done (vendored patch). Open the upstream PR below.
 - ~~Fix #35~~: done (vendored patch, path MTU discovery). Open the upstream PR below.
 - ~~Fix #36~~: done (vendored patch, settable RTO bounds). Open the upstream PR below.
+- ~~Fix #37~~: done (vendored patch, a FIN restarts the timeout). It stays in our tree; the text below is ready if the owner sends it.
 - File the other half of #32: fast retransmissions ignore the receive window (harmless with the #32 fix: the receiver drops what is past the edge, and the sender sends it again once the window opens).
 - ~~Fix #7~~: done in the netstack (family demultiplexing). An upstream family filter would let us delete `UdpSockets::demux` and the TCP stray hand-off.
 - File upstream issues for #1, #3, #4, #5, #7, #8, #9, #18, #20, #21, #24, #26 and #27, with minimal repros. Our deterministic simulations make good reproducers.
@@ -324,3 +326,39 @@ alone, 612 ms) and `a_delayed_ack_after_steady_round_trips_is_no_reason_to_retra
 transmit queue 1.85 s with a least timeout of 1 s, 1.05 s with 200 ms; with 1 % loss each way
 0.85 s to 5.83 s with 1 s, 0.85 s to 2.07 s with 200 ms, no seed slower; over a path of 300 ms
 each way, no retransmission with 200 ms.
+
+## Upstream-ready patch: a FIN restarts the timeout (#37)
+
+Written and tested against 0.14.0; not sent. The diff is
+[`smoltcp-0008-a-fin-restarts-the-timeout.patch`](smoltcp-0008-a-fin-restarts-the-timeout.patch)
+(1 file, +65; applies with `git apply` to the 0.14.0 crate, after the seven patches before it):
+exactly the change in `third_party/smoltcp`.
+
+**Title:** tcp: count the timeout from the FIN when an idle connection is closed
+
+**Description:**
+
+> `Socket::set_timeout` aborts a connection that hears nothing from its peer for the given time,
+> counted from the last segment received (`remote_last_ts`). `send_impl` clears that time when the
+> transmit buffer goes from empty to not empty, so that a connection idle for longer than its
+> timeout is not aborted for a silence that began before it had anything to say: `dispatch` then
+> starts counting from the first segment it sends. `close` did not do the same. A connection
+> idle for longer than its timeout and then closed with nothing queued kept the old time, and the
+> next `dispatch` found it timed out: it sent an RST in place of the FIN and went to CLOSED. A
+> FIN needs an acknowledgement as data does.
+>
+> This change clears `remote_last_ts` in `close` when the socket is in ESTABLISHED or CLOSE-WAIT
+> (the states `send` accepts data in) and its transmit buffer is empty. With data queued the count
+> already runs from that data, and stays.
+>
+> Tests: `test_close_after_idle_counts_the_timeout_from_the_fin` (idle since 100 ms, a timeout of
+> 1 s, closed at 5 s: the FIN goes at 5 s, and unacknowledged the RST at 6 s; before the change the
+> RST went at 5 s), `test_close_in_close_wait_after_idle_counts_the_timeout_from_the_fin` (the
+> same from CLOSE-WAIT, the FIN in LAST-ACK) and `test_close_with_data_queued_keeps_the_timeout`,
+> all in `socket/tcp.rs`. `cargo test --lib` passes with the default features (688 tests).
+
+**Found and verified in wasmnet:** the netstack's user timeout (RFC 9293, section 3.8.3) arms
+smoltcp's timeout at 5 minutes only while bytes or the FIN are unacknowledged. Its simulations
+`idle_for_ten_minutes_then_a_send_and_a_close_go_through` (an event stream idle for 10 minutes,
+then an event, then idle again and closed: without the patch the close is an RST) and
+`a_peer_gone_with_our_fin_in_flight_is_given_up_after_the_user_timeout` fail without it.

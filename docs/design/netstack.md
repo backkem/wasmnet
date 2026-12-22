@@ -344,7 +344,7 @@ app's own protocol on a port of its choosing.
 
 ## smoltcp, patched
 
-smoltcp is vendored in [third_party/smoltcp](../../third_party/smoltcp) with seven patches,
+smoltcp is vendored in [third_party/smoltcp](../../third_party/smoltcp) with eight patches,
 kept as files in [docs/upstream](../upstream): neighbor discovery rate-limited per address
 instead of per interface (`smoltcp-0001-neighbor-rate-limit-per-address.patch`), so a host
 resolves several neighbors within a second; a `snapshot` feature that reads and restores
@@ -356,9 +356,11 @@ ignored with the cut bytes (`smoltcp-0004-fin-past-the-receive-window.patch`), s
 ends with bytes missing; a fast retransmit that sends the FIN alone when only the FIN is
 unacknowledged (`smoltcp-0005-fast-retransmit-of-a-lone-fin.patch`), so a closing connection
 does not hang in that state; `Socket::path_mtu_lowered`
-(`smoltcp-0006-path-mtu-lowered.patch`), the hook behind path MTU discovery (below); and
+(`smoltcp-0006-path-mtu-lowered.patch`), the hook behind path MTU discovery (below);
 settable bounds of the retransmission timeout (`smoltcp-0007-settable-rto-bounds.patch`),
-behind `tcp.rto-min` (above).
+behind `tcp.rto-min` (above); and a close that counts the timeout from its FIN
+(`smoltcp-0008-a-fin-restarts-the-timeout.patch`), so the user timeout (above) never resets an
+idle connection that closes.
 [docs/upstream/smoltcp.md](../upstream/smoltcp.md) lists every smoltcp issue found and the
 workaround in use.
 
