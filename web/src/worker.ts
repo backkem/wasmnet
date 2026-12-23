@@ -23,7 +23,7 @@ export interface Init {
   seed: string;
   simulator: WebAssembly.Module;
   components: Record<string, ComponentSource>;
-  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'added' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded' | 'edge';
+  scenario?: 'example' | 'controls' | 'runtime' | 'portable' | 'portable-cost' | 'exports' | 'disks' | 'disk-cost' | 'sequence' | 'added' | 'pad-sequence' | 'pad-fresh' | 'frames' | 'frames-suspending' | 'device-clock' | 'device-suspends' | 'bounded' | 'unbounded' | 'edge' | 'restarts';
 }
 
 export interface Done {
@@ -216,7 +216,9 @@ serveRun<Init, Done>(async (init, ctx) => {
     instantiateCore: async (module, imports, device) => {
       cores.n += 1;
       coreSeen.push(`${device.index}:${device.name}`);
-      return WebAssembly.instantiate(module, imports);
+      const instance = await WebAssembly.instantiate(module, imports);
+      for (const e of Object.values(instance.exports)) if (e instanceof WebAssembly.Memory) made.push(new WeakRef(e));
+      return instance;
     },
   });
   if (init.scenario === 'disk-cost') {
@@ -277,6 +279,11 @@ serveRun<Init, Done>(async (init, ctx) => {
   if (init.scenario === 'device-clock' || init.scenario === 'device-suspends') {
     const t0 = performance.now();
     const notes = init.scenario === 'device-clock' ? await deviceClock(net) : await deviceSuspends(net);
+    return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
+  }
+  if (init.scenario === 'restarts') {
+    const t0 = performance.now();
+    const notes = await restarts(net, BigInt(init.seed));
     return { outcome: {} as Outcome, links: [], ms: Math.round(performance.now() - t0), notes };
   }
   if (init.scenario === 'edge') {
@@ -1002,6 +1009,55 @@ export async function instantiate(getCoreModule, imports, instantiateCore) {
 }
 `;
   return { ...sw, url: URL.createObjectURL(new Blob([code], { type: 'text/javascript' })) };
+}
+
+/** Every memory the core modules of this Worker's devices made, held weakly (`restarts` counts the ones alive). */
+const made: WeakRef<WebAssembly.Memory>[] = [];
+
+/** How many of `made` are alive after a collection. `gc` is there with `--js-flags=--expose-gc`. */
+async function memoriesAlive(): Promise<number> {
+  const { gc } = globalThis as { gc?: () => void };
+  if (!gc) throw new Error('the browser was started without --js-flags=--expose-gc');
+  // Several, a macrotask apart: what a finished promise or a closed stack held goes with the next.
+  for (let i = 0; i < 4; i += 1) {
+    gc();
+    await new Promise((wake) => setTimeout(wake, 10));
+  }
+  return new Set(made.map((r) => r.deref()).filter((m) => m !== undefined)).size;
+}
+
+/** How often the `restarts` scenario stops and starts its devices. */
+const RESTARTS = 50;
+
+/**
+ * The `restarts` scenario: devices stopped and started again `RESTARTS` times, each time a fresh
+ * instance, and what of the old ones stays in the tab: the example's server (its app waits in
+ * `accept`) and client, which fetches the page in every life; a client that would fetch in an hour
+ * (a timer pending); and a replicas controller (waiting in `changes.wait-any` and on its stdin).
+ * Reports how many of their memories are alive after a collection, before the first restart, after
+ * every tenth and after the network was replaced.
+ */
+async function restarts(net: Network, seed: bigint): Promise<Record<string, string>> {
+  await example(net, false);
+  await net.device('sleeper', 'node-http-get', { mac: '02:00:00:00:00:03', ipv4: '10.0.0.3/24', 'app.http-get.url': 'http://10.0.0.1/', 'app.http-get.start': '3600s' });
+  await net.device('rep', 'node-replicas', { mac: '02:00:00:00:00:09', ipv4: '10.0.0.9/24', 'app.replicas.replicas': '0', 'app.replicas.prefix': 'web', 'app.replicas.period': '3600s', 'app.replicas.wake': 'true', 'app.replicas.template.component': 'node-http-server' }, { infra: true, infraPrefix: 'web' });
+  let at = ms(200);
+  await net.run({ deadline: at });
+  const alive = [await memoriesAlive()];
+  for (let n = 1; n <= RESTARTS; n += 1) {
+    for (const device of ['server', 'client', 'sleeper', 'rep']) {
+      net.op({ kind: 'stop-device', device, at });
+      net.op({ kind: 'start-device', device, at: at + ms(1) });
+    }
+    at += ms(200);
+    await net.run({ deadline: at });
+    if (n % 10 === 0) alive.push(await memoriesAlive());
+  }
+  const journal = net.journal();
+  const count = (kind: string) => journal.filter((e) => e.record === 'event' && e.kind === kind).length;
+  const notes = { started: String(count('device-started')), fetched: String(count('http-get-done')), made: String(made.length) };
+  net.reset(seed);
+  return { ...notes, alive: JSON.stringify(alive), afterReset: String(await memoriesAlive()) };
 }
 
 /** What the HTTP client's `wait-for` was asked and when its answer came: `<called> +<d> due <at> fired <now>`. */

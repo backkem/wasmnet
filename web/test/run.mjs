@@ -28,7 +28,7 @@ if (!deployed && !fs.existsSync(path.join(site, 'main.js'))) {
 const server = deployed ? null : await serve(site, { port: 0 });
 const url = deployed ?? `http://127.0.0.1:${server.address().port}/wasmnet/`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
-const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+const browser = await chromium.launch({ headless: true, args: ['--js-flags=--expose-gc'], ...(executablePath ? { executablePath } : {}) });
 const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
@@ -446,6 +446,18 @@ await step("a bounded run's records stay flat: each capture a ring of its newest
 /** A run's records (`records` in worker.ts), parsed; its events of `kind` on `device`. */
 const recordsOf = (notes) => JSON.parse(notes.records);
 const eventsIn = (rec, kind, device) => rec.journal.filter((e) => e.record === 'event' && e.kind === kind && e.device === device);
+
+await step('devices stopped and started 50 times leave nothing in the tab: their memories alive after a collection stay as many, and none after the network is replaced', async () => {
+  const n = (await page.evaluate(() => window.wasmnetScenario('restarts', '42'))).notes;
+  const alive = JSON.parse(n.alive);
+  // Four devices, each started again 50 times; the client fetched the page in every life. The switch
+  // runs on, with one memory; every other life made its own anew.
+  if (n.started !== '200' || n.fetched !== '51') throw new Error(`started ${n.started} times, ${n.fetched} fetches`);
+  if (alive.length !== 6 || alive[0] < 5 || Number(n.made) !== 1 + 51 * (alive[0] - 1)) throw new Error(`memories alive ${n.alive}, of ${n.made} made`);
+  if (alive.some((a) => a !== alive[0])) throw new Error(`the stopped devices' memories stay: ${n.alive} alive, of ${n.made} made`);
+  if (n.afterReset !== '0') throw new Error(`${n.afterReset} memories alive after the network was replaced`);
+  return n;
+});
 
 await step("a device's own import answers at a later virtual instant through its clock, the same on every run; instantiateCore sees each device's core modules", async () => {
   const a = (await page.evaluate(() => window.wasmnetScenario('device-clock', '42'))).notes;

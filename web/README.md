@@ -105,8 +105,10 @@ measures a frame-heavy run (`frames`: a 2 MB fetch, with the plain switch and wi
 called through `Suspending` imports, `frames-suspending`), runs a per-device import that answers
 through the device's clock (`device-clock`: the client's `wait-for` served one latency later, and
 whose core modules `instantiateCore` saw) and a device whose exports answer with a promise
-(`device-suspends`: the switch wrapped so), each twice with equal records, and checks the message
-a browser without JSPI gets. With `NATIVE_JOURNAL` pointing at the native example's output
+(`device-suspends`: the switch wrapped so), each twice with equal records, stops and starts four
+devices 50 times and counts their memories alive after a collection (`restarts`: as many as before
+the first restart, and none once the network is replaced), and checks the message a browser without
+JSPI gets. With `NATIVE_JOURNAL` pointing at the native example's output
 (`cargo run -p wasmnet-host --example http > target/http-native.txt`) it also checks that every
 journal line of the native run appears in the browser run, at the same virtual time, and compares
 the captures in `target/http/`. `.github/workflows/pages.yml` does all of this and deploys

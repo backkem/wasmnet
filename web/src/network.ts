@@ -83,7 +83,7 @@ export interface DeviceDescriptor {
    * one instant fire in the order they were set. `wake` should only record what is due and
    * resolve promises (the guest's code waiting on them runs when the event loop settles, at the
    * same instant); it may call `now`, `timer` and `sleepUntil`, never a `Network` method. A timer
-   * belongs to its network: one set before a `reset` never fires.
+   * belongs to the device's instance: one set before the device stopped (or a `reset`) never fires.
    */
   timer(at: bigint, wake: () => void): void;
   /** `timer` as a promise: resolves at virtual instant `at`. */
@@ -262,6 +262,8 @@ interface Root {
   commands?: { invoke(now: bigint, command: string, argument: string): string };
   /** `wasmnet:reconfigure/reconfigure`: a refusal throws `{ tag: 'restart' | 'invalid', val }`. */
   reconfigure?: { reconfigure(now: bigint, config: [string, string][]): void };
+  /** jco's own: `stop` ends the instance, its tasks and what they wait for. */
+  _util?: { stop?(): void };
   [app: string]: unknown;
 }
 
@@ -309,6 +311,19 @@ interface Instance {
   exportFn(name: string): (...args: unknown[]) => unknown;
   /** Its device exports may answer with a promise (`ComponentSource.suspends`, or its `ports()` did). */
   suspends: boolean;
+  /** Its life: over once the simulator released it (`js_release`). */
+  life: Life;
+}
+
+/**
+ * One device instance's life, from its instantiation to its release: the device stopped, crashed
+ * or was removed, or its network was replaced. A stopped device started again is a new life at the
+ * same index.
+ */
+interface Life {
+  over: boolean;
+  /** The simulator's device-side exports as this instance's guest sees them (`deviceSide`). */
+  x: Exports;
 }
 
 const encoder = new TextEncoder();
@@ -343,13 +358,15 @@ const jspi = WebAssembly as unknown as {
 const PROMISING = ['wn_add_device', 'wn_step', 'wn_finish', 'wn_command', 'wn_invoke', 'wn_counters'] as const;
 
 /**
- * The exports a device's guest reaches (its imports call them), by device index. A guest of a
- * network that was replaced must not reach them: its index now names a device of the next
- * network. Those that answer something throw for it; those that only report are dropped.
+ * The exports a device's guest reaches (its imports call them), by device index. A guest that is
+ * over must not reach them: its index names the device started again, or a device of the network
+ * that replaced its own. Those that answer something throw for it; those that only report are
+ * dropped.
  */
 const DEVICE_ANSWERS = ['wn_now', 'wn_wall_now', 'wn_random_u64', 'wn_random_fill', 'wn_insecure_seed', 'wn_config_get', 'wn_config_all', 'wn_args', 'wn_env', 'wn_stdin', 'wn_infra', 'wn_infra_wait', 'wn_import', 'wn_timer'] as const;
 const DEVICE_REPORTS = ['wn_transmit', 'wn_log', 'wn_event', 'wn_output', 'wn_import_drop', 'wn_call_done'] as const;
 const REPLACED = 'the network this device belonged to was replaced';
+const STOPPED = 'this device was stopped';
 
 export class Network {
   private readonly x: Exports;
@@ -363,8 +380,6 @@ export class Network {
    * simulator (`reset`).
    */
   private generation = 0;
-  /** The device-side exports as the current generation's guests see them (`deviceSide`). */
-  private guarded: { generation: number; x: Exports } | null = null;
   private readonly options: Pick<NetworkOptions, 'deviceImports' | 'compile' | 'instantiateCore'>;
   private readonly supply: NetworkOptions['supply'];
   /** Devices by index; a slot is filled while `wn_add_device` asks for it. */
@@ -374,9 +389,9 @@ export class Network {
   /** What an import left for the simulator's `js_take`. */
   private stash: Uint8Array = new Uint8Array();
   /** Virtual timers by the simulator's id: the guest's wake-up. */
-  private readonly timers = new Map<number, () => void>();
+  private readonly timers = new Map<number, { life: Life; wake: () => void }>();
   /** `changes.wait` calls by the simulator's id: their promise's resolution. */
-  private readonly waits = new Map<number, (reply: codec.InfraReply) => void>();
+  private readonly waits = new Map<number, { life: Life; done: (reply: codec.InfraReply) => void }>();
   /** Guest stdin reads waiting for bytes, by device. */
   private readonly stdinWaiters = new Map<number, () => void>();
   private journalNext = 0;
@@ -423,7 +438,6 @@ export class Network {
   /** `js_network_replaced`: drops everything kept for the old network (one implementation for `reset` and an embedder's export). */
   private replaced(): void {
     this.generation += 1;
-    this.guarded = null;
     this.instances.length = 0;
     this.pending = null;
     this.stash = new Uint8Array();
@@ -445,19 +459,19 @@ export class Network {
   }
 
   /**
-   * The device-side exports for the guests of the current network: each refuses (or drops) a
-   * call once that network was replaced, so a late call of an old guest never reaches the device
-   * of the same index in the next one.
+   * A new life, with the device-side exports for its guest: each refuses (or drops) a call once
+   * the instance was released or its network replaced, so a late call of an old guest never
+   * reaches the device of the same index after it.
    */
-  private deviceSide(): Exports {
-    if (this.guarded?.generation === this.generation) return this.guarded.x;
+  private deviceSide(): Life {
     const generation = this.generation;
-    const live = () => generation === this.generation;
+    const life: Life = { over: false, x: this.x };
+    const live = () => !life.over && generation === this.generation;
     const x: Record<string, unknown> = { ...this.x };
     for (const name of DEVICE_ANSWERS) {
       const f = this.x[name] as unknown as AnyFn;
       x[name] = (...args: never[]) => {
-        if (!live()) throw new Error(REPLACED);
+        if (!live()) throw new Error(generation === this.generation ? STOPPED : REPLACED);
         return f(...args);
       };
     }
@@ -465,8 +479,34 @@ export class Network {
       const f = this.x[name] as unknown as AnyFn;
       x[name] = (...args: never[]) => (live() ? f(...args) : undefined);
     }
-    this.guarded = { generation, x: x as unknown as Exports };
-    return this.guarded.x;
+    life.x = x as unknown as Exports;
+    return life;
+  }
+
+  /**
+   * `js_release`: device `dev`'s instance is over. What it waited for is dropped, and jco is told
+   * to stop it. Without that jco's scheduler goes on asking whether a suspended task of it may run,
+   * for ever: the entry it keeps in the kit's event loop holds the tasks, and they the instance and
+   * its memories (docs/design/browser.md, "A device that is over").
+   */
+  private release(dev: number): void {
+    const d = this.instances[dev];
+    delete this.instances[dev];
+    if (!d) return;
+    // First: what stopping it runs (its resources' destructors) must not reach the simulator.
+    d.life.over = true;
+    for (const [id, t] of this.timers) if (t.life === d.life) this.timers.delete(id);
+    for (const [id, w] of this.waits) if (w.life === d.life) this.waits.delete(id);
+    // A waiting stdin read is patient work for the kit's loop: end it (it reads the end of stdin).
+    const read = this.stdinWaiters.get(dev);
+    this.stdinWaiters.delete(dev);
+    read?.();
+    try {
+      d.root._util?.stop?.();
+    } catch (err) {
+      // An embedder's resource that failed to go: the instance is stopped all the same.
+      console.error(`${d.name}: ${message(err)}`);
+    }
   }
 
   /** The current network's portable interfaces (read on first use after it was made). */
@@ -606,7 +646,7 @@ export class Network {
         wake?.();
       },
       js_release: (dev: number) => {
-        delete n().instances[dev];
+        n().release(dev);
       },
       js_compile: new jspi.Suspending(((dp: number, dl: number, bp: number, bl: number) => n().compile(dp, dl, bp, bl)) as AnyFn),
       ...Network.deviceCall(n, 'receive', (self, dev: number, port: number, now: bigint, ptr: number, len: number) => {
@@ -656,9 +696,9 @@ export class Network {
       },
       js_timer_fire: (timer: number) => {
         const self = n();
-        const wake = self.timers.get(timer);
+        const due = self.timers.get(timer);
         self.timers.delete(timer);
-        wake?.();
+        due?.wake();
       },
       // One of the device's export functions by name (commands and configuration changes in
       // place come this way): its value, a `result`'s error (jco throws `ComponentError`), or a
@@ -690,9 +730,9 @@ export class Network {
       }) as AnyFn),
       js_wait_done: (wait: number, ptr: number, len: number) => {
         const self = n();
-        const done = self.waits.get(wait);
+        const waiting = self.waits.get(wait);
         self.waits.delete(wait);
-        done?.(codec.decodeInfraReply(self.view(ptr, len).slice()));
+        waiting?.done(codec.decodeInfraReply(self.view(ptr, len).slice()));
       },
       js_network_replaced: (_seed: bigint) => {
         n()?.replaced();
@@ -751,8 +791,8 @@ export class Network {
 
   /** Reports an async export call's end to the simulator: 0 ok, 1 an app's `err`, 2 a trap. */
   private track(dev: number, call: number, p: Promise<unknown>, app: boolean): void {
-    // Its end belongs to the network it started in: dropped if that one was replaced meanwhile.
-    const x = this.deviceSide();
+    // Its end belongs to the instance it runs in: dropped if that one is over by then.
+    const x = this.instance(dev).life.x;
     p.then(
       () => {
         touch();
@@ -824,7 +864,8 @@ export class Network {
     if (!source) throw new Error(`no component ${component} (known: ${Object.keys(this.sources).join(', ')})`);
     // Every core instance it makes, for its memories: what the simulator counts and bounds.
     const memories = new Set<WebAssembly.Memory>();
-    const clock = this.clock(dev);
+    const life = this.deviceSide();
+    const clock = this.clock(dev, life);
     const device: DeviceDescriptor = { index: dev, name, component, ...clock };
     const own = this.options.instantiateCore;
     const instantiateCore = async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
@@ -833,7 +874,7 @@ export class Network {
       return instance;
     };
     const extra = this.options.deviceImports?.(device) ?? {};
-    const imports = { ...this.imports(dev, clock) };
+    const imports = { ...this.imports(dev, clock, life) };
     // By unversioned name, as the kit keys imports, merged over the binding's own.
     for (const [k, v] of Object.entries(extra)) imports[unversioned(k)] = { ...(imports[unversioned(k)] ?? {}), ...v };
     const compile = this.options.compile;
@@ -856,7 +897,7 @@ export class Network {
       const iface = full.get(e.slice(0, hash));
       return loaded.exportFn(iface ? `${iface}${e.slice(hash)}` : e);
     };
-    return { name, component, root, apps, memories, exports, exportFn, suspends: source.suspends === true };
+    return { name, component, root, apps, memories, exports, exportFn, suspends: source.suspends === true, life };
   }
 
   /** The `instance` message for device `dev`'s instance: its ports and what it exports. */
@@ -904,15 +945,14 @@ export class Network {
   /**
    * Device `dev`'s virtual clock: what its WASI clocks and timers read, and what
    * `DeviceDescriptor` hands an embedder's per-device imports. One timer table for both; a timer
-   * set after the device's network was replaced never fires.
+   * of an instance that is over never fires.
    */
-  private clock(dev: number): Pick<DeviceDescriptor, 'now' | 'timer' | 'sleepUntil'> {
-    // The device-side exports of this network only (`deviceSide`): an old guest's call is refused.
-    const x = this.deviceSide();
+  private clock(dev: number, life: Life): Pick<DeviceDescriptor, 'now' | 'timer' | 'sleepUntil'> {
+    const x = life.x;
     const generation = this.generation;
     const timer = (at: bigint, wake: () => void) => {
       touch();
-      if (generation === this.generation) this.timers.set(x.wn_timer(dev, U64(at)), wake);
+      if (!life.over && generation === this.generation) this.timers.set(x.wn_timer(dev, U64(at)), { life, wake });
     };
     return {
       now: () => U64(x.wn_now()),
@@ -928,9 +968,8 @@ export class Network {
   }
 
   /** Device `dev`'s world, as the kit's WASI reads it: everything from the simulator. */
-  private world(dev: number, clock: Pick<DeviceDescriptor, 'now' | 'timer'>): World {
-    // The device-side exports of this network only (`deviceSide`): an old guest's call is refused.
-    const x = this.deviceSide();
+  private world(dev: number, clock: Pick<DeviceDescriptor, 'now' | 'timer'>, life: Life): World {
+    const x = life.x;
     const generation = this.generation;
     const self = this;
     const stream = (s: RandomStream) => (s === 'secure' ? 0 : 1);
@@ -983,10 +1022,10 @@ export class Network {
       },
       // What `Op::Stdin` wrote, queued by the simulator; a read with nothing queued waits for
       // more (the kit treats that promise as patient: under a virtual clock input may never come).
-      // A replaced network's guest reads the end of its stdin (`undefined`), asking nothing.
+      // The guest of an instance that is over reads the end of its stdin (`undefined`), asking nothing.
       stdin: () => {
         const read = (): Uint8Array | undefined | Promise<Uint8Array | undefined> => {
-          if (generation !== self.generation) return undefined;
+          if (life.over || generation !== self.generation) return undefined;
           const chunk = self.result(x.wn_stdin(dev));
           return chunk.length > 0 ? chunk : new Promise<void>((wake) => self.stdinWaiters.set(dev, wake)).then(read);
         };
@@ -1006,16 +1045,16 @@ export class Network {
   }
 
   /** A `wasmnet:infra` call that waits (`changes.wait`, `changes.wait-any`): settles when the simulator answers it (during a later step). */
-  private infraWait(x: Exports, dev: number, fn: string, args: unknown[]): Promise<unknown> {
+  private infraWait(life: Life, dev: number, fn: string, args: unknown[]): Promise<unknown> {
     touch();
     const settle = (reply: codec.InfraReply): Promise<unknown> => {
       if ('value' in reply) return Promise.resolve(reply.value);
       if ('error' in reply) return Promise.reject({ payload: reply.error });
       return Promise.reject(new Error(reply.failed));
     };
-    const id = this.withBytes(codec.encodeInfraCall(fn, args), (p, l) => x.wn_infra_wait(dev, p, l));
+    const id = this.withBytes(codec.encodeInfraCall(fn, args), (p, l) => life.x.wn_infra_wait(dev, p, l));
     if (id < 0) return settle(codec.decodeInfraReply(this.result()));
-    return new Promise((resolve) => this.waits.set(id, resolve)).then((reply) => settle(reply as codec.InfraReply));
+    return new Promise<codec.InfraReply>((done) => this.waits.set(id, { life, done })).then(settle);
   }
 
   /**
@@ -1117,18 +1156,17 @@ export class Network {
     return out;
   }
 
-  private imports(dev: number, clock: Pick<DeviceDescriptor, 'now' | 'timer'>): Imports {
-    // The device-side exports of this network only (`deviceSide`): an old guest's call is refused.
-    const x = this.deviceSide();
+  private imports(dev: number, clock: Pick<DeviceDescriptor, 'now' | 'timer'>, life: Life): Imports {
+    const x = life.x;
     const infra: Imports = { 'wasmnet:infra/types': {} };
     for (const [iface, fns] of Object.entries(INFRA)) {
       infra[`wasmnet:infra/${iface}`] = Object.fromEntries(fns.map((f) => [f, (...args: unknown[]) => this.infra(x, dev, `${iface}.${kebab(f)}`, args)]));
     }
     for (const [iface, fns] of Object.entries(INFRA_WAITS)) {
-      infra[`wasmnet:infra/${iface}`] = Object.fromEntries(fns.map((f) => [f, (...args: unknown[]) => this.infraWait(x, dev, `${iface}.${kebab(f)}`, args)]));
+      infra[`wasmnet:infra/${iface}`] = Object.fromEntries(fns.map((f) => [f, (...args: unknown[]) => this.infraWait(life, dev, `${iface}.${kebab(f)}`, args)]));
     }
     return {
-      ...wasiImports(this.world(dev, clock)),
+      ...wasiImports(this.world(dev, clock, life)),
       ...infra,
       ...this.portableImports(x, dev),
       'wasmnet:link/types': {},

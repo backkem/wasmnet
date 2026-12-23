@@ -80,6 +80,19 @@ the page's existing message: jco's runtime needs JSPI anyway. When a device stop
 is removed its actor is dropped: the registry forgets that instance (what its guest still
 calls is an orphan) and the page lets go of it (`js_release`); a start makes a fresh one.
 
+**A device that is over** leaves nothing in the tab. Dropping the page's reference to its instance
+is not enough. jco's scheduler asks, on every idle pass of the kit's event loop, whether a
+suspended task may run on, and it does so for as long as one is suspended; a stopped device's tasks
+are suspended for ever. So the loop's entry held the scheduler, that the tasks, and those the
+instance with its memories: a tab that stopped and started a device often had, in the end, no room
+for another memory (each reserves gigabytes of address space). At `js_release` the binding
+therefore ends the instance: from then on a call of its guest that the simulator would answer throws
+and a report is dropped (its index may name the device started again), its timers and waits go, a
+waiting stdin read ends, and jco's own `stop` drops its tasks, their waits and its entries in the
+loop, and runs the destructors of resources it still owned. A replacement (below) releases every
+device, so the same holds for a network's. The page test's step "devices stopped and started 50
+times" counts the memories alive after a collection.
+
 Before it instantiates anything the simulator asks the page for the component's import names
 (`js_imports`: `ComponentSource.imports`, which the page build records with
 `wasm-tools component wit`) and refuses a component that imports `wasmnet:infra` for a device
@@ -487,7 +500,7 @@ call of an old guest would name a device of the new network. The binding numbers
 (a generation) and builds every device's imports for the generation they were made in: once it
 is over, a call the simulator would answer throws, a report (a frame, a log line, an async
 call's end) is dropped, a timer never fires, a stdin read sees the end of stdin (a waiting read
-is ended at the replacement, so the kit's loop has no patient work of the old network left), and
+is ended at its device's release, so the kit's loop has no patient work of the old network left), and
 a wait's answer can never come, because the waits and timers were dropped with their ids. A
 `run` or `device()` of the binding that was in progress across a `reset` throws. On the Rust
 side each network has a fresh registry: a handle of the old one finds no device.
