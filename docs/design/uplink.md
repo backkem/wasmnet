@@ -174,8 +174,8 @@ goes to the router unchanged):
 
 **Events** (`wasmnet:link/log.event`, in the router device's journal):
 `uplink-flow-opened {proto, from, to, host}`, `uplink-flow-closed {proto, from, to, bytes-out,
-bytes-in, reason}` (`closed`, `reset`, or `idle` for a UDP mapping), `uplink-refused {proto,
-from, to, reason}` (`no-rule`, `table-full`, `host-refused`, `host-denied`, `unreachable`,
+bytes-in, reason}` (`closed`, `reset`, or `idle` for a UDP mapping and a forwarded flow left
+behind), `uplink-refused {proto, from, to, reason}` (`no-rule`, `table-full`, `host-refused`, `host-denied`, `unreachable`,
 `no-icmp`, `unsupported`, `mapped-address`; once per flow by default, `uplink.trace-refused`),
 `uplink-lookup {name, answers}` (the addresses, `nxdomain` or `servfail`), and the rule changes
 above. At start the image logs the uplink's port, MAC, addresses and rule count.
@@ -210,8 +210,11 @@ one of the router's own; a listener named twice is refused too.
 address; port 0 is a port the host picks. `uplink-forward-listening {listen, to}` names the
 address actually bound, so an embedder (or a check) can listen on port 0 and read the port from
 the journal. A listener the host refuses is `uplink-forward-refused {listen, to, reason}` with
-`host-denied` (the grant names no such listener) or `host-bind` and the host's `error` (the
-address in use, not the host's), and nothing is retried.
+`host-denied` (the grant names no such listener, or the system keeps the port to itself) or
+`host-bind` and the host's `error` (`address-in-use`, `address-not-bindable`). The uplink asks again
+2 s later, then 4 s, doubling to a minute, for as long as it is refused: another program may let the
+port go, and nothing else tells. The same refusal again is not journalled; `uplink-forward-listening`
+is, when it opens.
 
 **Each connection.** The uplink opens the inside connection itself, as a client: from its own
 address on its port (`10.255.255.2` in the examples) and a port of its own taken in turn from
@@ -227,11 +230,16 @@ delivered.
 **Refused.** A connection the inside resets (nothing listens on that port) is closed on the host
 and journalled `uplink-forward-refused {listen, from, to, reason inside-refused}`; one the inside
 does not answer in 10 s is `inside-unreachable`. A connection past `uplink.max-flows` is closed at
-once (`table-full`): forwarded flows count with the flows out and the UDP mappings.
+once (`table-full`): forwarded flows count with the flows out and the UDP mappings. So is one past
+`uplink.max-forwarded` (`forwards-full`): any program that reaches the listener can hold
+connections to it, and set below `uplink.max-flows` this keeps it from using up the way out's.
 
 **What ends a flow.** Either side closing or resetting, or the inside's TCP giving up on
 retransmissions. Nothing of the uplink's own ends a quiet one: a connection kept alive and idle
-stays open, as long as both its ends keep it (the uplink sends no keep-alive of its own).
+stays open, as long as both its ends keep it (the uplink sends no keep-alive of its own). Once the
+inside ended its side, though, the flow waits for the host's client alone, which may never read or
+close: when no byte moved either way for 30 s after that, the uplink resets the inside, closes the
+host's connection whatever it still owes, and journals the flow closed with reason `idle`.
 
 **Who may come in.** Two locks again: the forward, which the embedder configures, and the host's
 grant, which must name the listener ([`listen`](#the-hosts-grant)). Connections are accepted from

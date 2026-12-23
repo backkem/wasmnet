@@ -89,16 +89,35 @@ pub enum ConnectError {
 
 /// How long the uplink waits for an inside server to answer a forwarded connection.
 pub const FORWARD_CONNECT_NS: u64 = 10_000_000_000;
+/// How long a forwarded connection may move no byte once the inside ended its side, before the
+/// uplink ends it: a program on the host that neither reads nor closes keeps no flow by it.
+pub const FORWARD_LINGER_NS: u64 = 30_000_000_000;
+/// How long after a listener the host refused the next try waits, at first and at most: each
+/// refusal doubles it.
+pub const LISTEN_RETRY_NS: (u64, u64) = (2_000_000_000, 60_000_000_000);
 /// The uplink's own ports for forwarded connections, taken in turn.
 const FORWARD_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
 
 /// How a forward's listener failed on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenError {
-    /// The host's grant does not allow listening there.
+    /// The host's grant does not allow listening there, or its system does not.
     Denied,
     /// The host refused it otherwise (the address in use, not the host's), in the host's words.
     Bind(String),
+}
+
+/// A forward's listener on the host.
+#[derive(Debug)]
+struct Listener {
+    /// What it bound, once it is up.
+    bound: Option<SocketAddr>,
+    /// The refusal last journalled: the same one again is not.
+    refused: Option<ListenError>,
+    /// When the host is asked again, after a refusal.
+    retry_at: Option<u64>,
+    /// How long the next try waits after the next refusal.
+    wait: u64,
 }
 
 /// What the inside sent on a flow, for the host.
@@ -152,6 +171,11 @@ struct Inbound {
     established: bool,
     /// Why the inside connection ended before it was up.
     failed: Option<&'static str>,
+    /// The flow's bytes, both ways, when they were last seen to have moved, and when that was; the
+    /// time moves on by itself until the inside ended its side.
+    moved: (u64, u64),
+    /// The uplink ended it ([`FORWARD_LINGER_NS`]).
+    lapsed: bool,
 }
 
 /// The counters, in the order `counters` lists them.
@@ -284,8 +308,10 @@ pub struct Uplink {
     udp_by_inside: BTreeMap<SocketAddr, u64>,
     /// The host's default-route source per family (IPv4, IPv6), for STUN answers.
     probed: (udp::Probe, udp::Probe),
-    /// What each forward's listener bound, once it is up.
-    forwards_bound: Vec<Option<SocketAddr>>,
+    /// Each forward's listener.
+    listeners: Vec<Listener>,
+    /// A flow lapsed since the glue last asked ([`Uplink::take_lapsed`]).
+    lapsed: bool,
     /// The next of the uplink's own ports to try for a forwarded flow.
     next_port: u16,
 }
@@ -329,7 +355,16 @@ impl Uplink {
                 at: f.listen,
             })
             .collect();
-        let forwards_bound = vec![None; config.forwards.len()];
+        let listeners = config
+            .forwards
+            .iter()
+            .map(|_| Listener {
+                bound: None,
+                refused: None,
+                retry_at: None,
+                wait: LISTEN_RETRY_NS.0,
+            })
+            .collect();
         Uplink {
             config,
             mac,
@@ -350,7 +385,8 @@ impl Uplink {
             udp: BTreeMap::new(),
             udp_by_inside: BTreeMap::new(),
             probed: (udp::Probe::NotAsked, udp::Probe::NotAsked),
-            forwards_bound,
+            listeners,
+            lapsed: false,
             next_port: *FORWARD_PORTS.start(),
         }
     }
@@ -657,22 +693,31 @@ impl Uplink {
     }
 
     /// The host's listener for forward `forward` is up at `result` (the address it bound), or
-    /// failed.
-    pub fn listening(&mut self, forward: usize, result: Result<SocketAddr, ListenError>) {
-        let Some(f) = self.config.forwards.get(forward).copied() else {
+    /// failed, at `now`. One the host refused is asked for again, later each time
+    /// ([`LISTEN_RETRY_NS`]).
+    pub fn listening(&mut self, now: u64, forward: usize, result: Result<SocketAddr, ListenError>) {
+        let (Some(f), Some(listener)) = (
+            self.config.forwards.get(forward).copied(),
+            self.listeners.get_mut(forward),
+        ) else {
             return;
         };
         match result {
             Ok(bound) => {
-                if let Some(b) = self.forwards_bound.get_mut(forward) {
-                    *b = Some(bound);
-                }
+                listener.bound = Some(bound);
+                listener.refused = None;
                 self.event(
                     "uplink-forward-listening",
                     vec![("listen", bound.to_string()), ("to", f.to.to_string())],
                 );
             }
             Err(e) => {
+                listener.retry_at = Some(now.saturating_add(listener.wait));
+                listener.wait = (listener.wait * 2).min(LISTEN_RETRY_NS.1);
+                if listener.refused.as_ref() == Some(&e) {
+                    return;
+                }
+                listener.refused = Some(e.clone());
                 self.counters.forward_refused += 1;
                 let (reason, error) = match e {
                     ListenError::Denied => ("host-denied", None),
@@ -693,15 +738,11 @@ impl Uplink {
 
     /// The host accepted a connection from `peer` on forward `forward`'s listener, at `now`: the
     /// flow that carries it, its inside connection opening from the uplink's own address; `None`
-    /// if it is refused (the flow table is full), and the host closes it.
+    /// if it is refused (the flow table is full, or the forwards' part of it), and the host closes it.
     pub fn accepted(&mut self, now: u64, forward: usize, peer: SocketAddr) -> Option<u64> {
         let f = self.config.forwards.get(forward).copied()?;
-        let listen = self
-            .forwards_bound
-            .get(forward)
-            .copied()
-            .flatten()
-            .unwrap_or(f.listen);
+        let bound = self.listeners.get(forward).and_then(|l| l.bound);
+        let listen = bound.unwrap_or(f.listen);
         let refuse = |up: &mut Uplink, reason: &str| {
             up.counters.forward_refused += 1;
             up.event(
@@ -716,6 +757,11 @@ impl Uplink {
         };
         if self.flow_count() >= self.config.max_flows as usize {
             refuse(self, "table-full");
+            return None;
+        }
+        let forwarded = self.flows.values().filter(|f| f.inbound.is_some());
+        if forwarded.count() >= self.config.max_forwarded as usize {
+            refuse(self, "forwards-full");
             return None;
         }
         let own = match f.to.ip() {
@@ -758,6 +804,8 @@ impl Uplink {
                     opened_at: now,
                     established: false,
                     failed: None,
+                    moved: (0, now),
+                    lapsed: false,
                 }),
             },
         );
@@ -993,10 +1041,22 @@ impl Uplink {
             let (Some(i), State::Open { socket }) = (f.inbound.as_mut(), &f.state) else {
                 continue;
             };
-            if i.established || i.failed.is_some() {
+            if i.failed.is_some() {
                 continue;
             }
             let s = self.sockets.get_mut::<tcp::Socket>(*socket);
+            if i.established {
+                // Its bytes are done, or the host's client takes them no more: ended.
+                let bytes = f.bytes_out + f.bytes_in;
+                if !inside_ended(s) || i.moved.0 != bytes {
+                    i.moved = (bytes, now);
+                } else if !i.lapsed && now.saturating_sub(i.moved.1) >= FORWARD_LINGER_NS {
+                    s.abort();
+                    i.lapsed = true;
+                    self.lapsed = true;
+                }
+                continue;
+            }
             match s.state() {
                 tcp::State::SynSent => {}
                 tcp::State::Closed | tcp::State::TimeWait => {
@@ -1010,6 +1070,13 @@ impl Uplink {
                     i.established = true;
                     s.set_timeout(None);
                 }
+            }
+        }
+        for (forward, l) in self.listeners.iter_mut().enumerate() {
+            if l.retry_at.is_some_and(|at| at <= now) {
+                l.retry_at = None;
+                let at = self.config.forwards[forward].listen;
+                self.requests.push_back(Request::Listen { forward, at });
             }
         }
         let over: Vec<u64> = self
@@ -1046,7 +1113,12 @@ impl Uplink {
                     ("bytes-in", f.bytes_in.to_string()),
                     (
                         "reason",
-                        if f.host_reset { "reset" } else { "closed" }.to_owned(),
+                        match &f.inbound {
+                            Some(i) if i.lapsed => "idle",
+                            _ if f.host_reset => "reset",
+                            _ => "closed",
+                        }
+                        .to_owned(),
                     ),
                 ];
                 if let Some(i) = &f.inbound {
@@ -1072,7 +1144,34 @@ impl Uplink {
             .iface
             .poll_at(instant(now), &self.sockets)
             .map(|t| nanos(t).max(now));
-        [smol, self.udp_expiry()].into_iter().flatten().min()
+        let retry = self.listeners.iter().filter_map(|l| l.retry_at).min();
+        let linger = self.flows.values().filter_map(|f| {
+            let (Some(i), State::Open { socket }) = (&f.inbound, &f.state) else {
+                return None;
+            };
+            let ended = i.established && !i.lapsed && !f.host_done;
+            (ended && inside_ended(self.sockets.get::<tcp::Socket>(*socket)))
+                .then(|| i.moved.1.saturating_add(FORWARD_LINGER_NS))
+        });
+        let linger = linger.min().map(|t| t.max(now));
+        [smol, self.udp_expiry(), retry.map(|t| t.max(now)), linger]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The uplink ended `flow` for moving nothing after the inside did, or it is gone: the glue
+    /// lets go of the host's socket, whatever that still owes its client.
+    pub fn lapsed(&self, flow: u64) -> bool {
+        self.flows
+            .get(&flow)
+            .is_none_or(|f| f.inbound.as_ref().is_some_and(|i| i.lapsed))
+    }
+
+    /// Whether a flow lapsed since the last call: the glue's jobs have something to do though no
+    /// frame says so.
+    pub fn take_lapsed(&mut self) -> bool {
+        std::mem::take(&mut self.lapsed)
     }
 
     /// The events since the last call.
@@ -1176,6 +1275,18 @@ impl Uplink {
             _ => return None,
         })
     }
+}
+
+/// The inside sends no more on this connection: it closed its side, or the connection is over.
+fn inside_ended(s: &tcp::Socket) -> bool {
+    matches!(
+        s.state(),
+        tcp::State::CloseWait
+            | tcp::State::LastAck
+            | tcp::State::Closing
+            | tcp::State::TimeWait
+            | tcp::State::Closed
+    )
 }
 
 mod udp;

@@ -707,7 +707,7 @@ fn forwarding(extra: &[(&str, &str)]) -> Net {
             at: sa("127.0.0.1:0")
         }]
     );
-    n.up.listening(0, Ok(sa("127.0.0.1:47080")));
+    n.up.listening(0, 0, Ok(sa("127.0.0.1:47080")));
     n
 }
 
@@ -732,12 +732,93 @@ fn a_forward_listens_where_the_host_bound_it_or_says_why_not() {
         "the bound address"
     );
     assert_eq!(up[0].get("to"), Some("10.0.0.5:80"));
-    n.up.listening(0, Err(ListenError::Denied));
-    n.up.listening(0, Err(ListenError::Bind("address-in-use".into())));
+    n.up.listening(0, 0, Err(ListenError::Denied));
+    n.up.listening(0, 0, Err(ListenError::Bind("address-in-use".into())));
     let refused = n.events("uplink-forward-refused");
     assert_eq!(refused[0].get("reason"), Some("host-denied"));
     assert_eq!(refused[1].get("reason"), Some("host-bind"));
     assert_eq!(refused[1].get("error"), Some("address-in-use"));
+}
+
+/// The host's listener is refused, asked for again after 2 s, 4 s and so on to a minute, and
+/// opens once the host lets it; one refusal said once, another when its words change.
+#[test]
+fn a_listener_the_host_refuses_is_asked_for_again_later_each_time() {
+    let s = 1_000_000_000;
+    let mut n = Net::new(&[
+        ("port0.ipv4", "10.0.0.254/24"),
+        ("uplink.forwards", FORWARDS),
+    ]);
+    let listen = Request::Listen {
+        forward: 0,
+        at: sa("127.0.0.1:0"),
+    };
+    assert_eq!(n.up.take_requests(), std::slice::from_ref(&listen));
+    let in_use = || Err(ListenError::Bind("address-in-use".into()));
+    n.up.listening(0, 0, in_use());
+    let mut now = 0;
+    for wait in [2, 4, 8, 16, 32, 60, 60] {
+        let at = now + wait * s;
+        assert_eq!(n.up.next_wakeup(now), Some(at));
+        n.up.poll(at - 1);
+        assert_eq!(n.up.take_requests(), []);
+        n.up.poll(at);
+        assert_eq!(n.up.take_requests(), std::slice::from_ref(&listen));
+        assert_eq!(n.up.next_wakeup(at), None, "asked, and not again meanwhile");
+        n.up.listening(at, 0, in_use());
+        now = at;
+    }
+    assert_eq!(n.events("uplink-forward-refused").len(), 1);
+    let other = ListenError::Bind("address-not-bindable".into());
+    n.up.listening(now, 0, Err(other));
+    assert_eq!(n.events("uplink-forward-refused").len(), 1);
+    n.up.listening(now, 0, Ok(sa("127.0.0.1:47080")));
+    let up = n.events("uplink-forward-listening");
+    assert_eq!(up[0].get("listen"), Some("127.0.0.1:47080"));
+}
+
+/// A client on the host that neither reads nor closes: once the inside ended its side, the flow is
+/// ended 30 s after its last byte. One the inside keeps open stays, however quiet.
+#[test]
+fn a_forwarded_flow_the_inside_ended_goes_once_it_is_quiet() {
+    let mut n = forwarding(&[]);
+    let srv = [server(&mut n, 80), server(&mut n, 80)];
+    let left = n.up.accepted(n.now, 0, sa(PEER)).unwrap();
+    let kept = n.up.accepted(n.now, 0, sa("127.0.0.1:50001")).unwrap();
+    n.settle(1);
+    n.settle(1);
+    let ended = srv.into_iter().find(|&s| {
+        let from = n.sock(s).remote_endpoint().expect("connected");
+        from.port == 49152
+    });
+    let ended = ended.expect("the first flow's server");
+    n.sock(ended).send_slice(b"bye").unwrap();
+    n.sock(ended).close();
+    n.settle(1);
+    n.settle(1);
+    // Its answer is read out late: the time counts from there.
+    for _ in 0..20 {
+        n.settle(1_000);
+    }
+    assert_eq!(n.up.inside_step(left, 100), InsideStep::Data(b"bye".into()));
+    assert_eq!(n.up.inside_step(left, 100), InsideStep::End);
+    for _ in 0..29 {
+        n.settle(1_000);
+    }
+    assert!(!n.up.lapsed(left));
+    assert!(!n.up.take_lapsed());
+    for _ in 0..2 {
+        n.settle(1_000);
+    }
+    assert!(n.up.lapsed(left) && n.up.take_lapsed());
+    assert_eq!(n.up.send_room(left), None, "the host is read no more");
+    n.up.host_done(left);
+    n.settle(1);
+    let closed = n.events("uplink-flow-closed");
+    assert_eq!(closed[0].get("reason"), Some("idle"));
+    assert_eq!(closed[0].get("from"), Some(PEER));
+    assert_eq!(n.up.flow_count(), 1);
+    assert!(!n.up.lapsed(kept));
 }
 
 #[test]
@@ -922,4 +1003,15 @@ fn forwarded_flows_count_against_the_flow_bound() {
     let refused = n.events("uplink-forward-refused");
     assert_eq!(refused[0].get("reason"), Some("table-full"));
     assert_eq!(refused[0].get("from"), Some("127.0.0.1:50001"));
+}
+
+/// The forwards' part of the flows is full: the way out still has the rest.
+#[test]
+fn forwarded_flows_leave_the_way_out_its_own() {
+    let mut n = forwarding(&[("uplink.max-flows", "3"), ("uplink.max-forwarded", "1")]);
+    assert!(n.up.accepted(n.now, 0, sa(PEER)).is_some());
+    assert_eq!(n.up.accepted(n.now, 0, sa("127.0.0.1:50001")), None);
+    let refused = n.events("uplink-forward-refused");
+    assert_eq!(refused[0].get("reason"), Some("forwards-full"));
+    assert_eq!(n.up.flow_count(), 1);
 }

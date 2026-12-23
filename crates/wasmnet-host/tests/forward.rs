@@ -358,3 +358,45 @@ fn two_connections_at_once_and_one_kept_alive_through_an_idle_spell() {
     );
     assert_eq!(events(&journal, "server", "http-request").len(), 3, "{log}");
 }
+
+/// Runs `network` until r0 journalled an event of `kind`, and that event.
+fn event(network: &mut Network, kind: &str) -> Vec<(String, String)> {
+    let there = |n: &Network| !events(&n.journal(), "r0", kind).is_empty();
+    assert!(
+        run_paced(network, there, Duration::from_secs(60)),
+        "no {kind}\n{}",
+        transcript(&network.journal())
+    );
+    events(&network.journal(), "r0", kind).remove(0)
+}
+
+/// Another program has the port: refused in the system's word for it, asked for again, and open
+/// once the other let it go.
+#[test]
+fn a_port_in_use_is_said_and_opens_once_it_is_free() {
+    let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let at = held.local_addr().expect("its address");
+    let host = host();
+    let grant = HostSockets::new().listen(at);
+    let mut network = network(&host, &format!("tcp {at} to {SERVER}:80"), grant);
+    let refused = event(&mut network, "uplink-forward-refused");
+    assert_eq!(field(&refused, "reason"), "host-bind");
+    assert_eq!(field(&refused, "error"), "address-in-use");
+    drop(held);
+    assert_eq!(listening(&mut network), at);
+}
+
+/// A client that takes its answer and then neither reads nor closes: the uplink ends the flow 30 s
+/// after its last byte, and the client finds its connection closed.
+#[test]
+fn a_client_that_never_closes_keeps_no_flow() {
+    let host = host();
+    let forward = format!("tcp 127.0.0.1:0 to {SERVER}:80");
+    let mut network = network(&host, &forward, listen_grant());
+    let at = listening(&mut network);
+    let mut held = TcpStream::connect(at).expect("connected");
+    held.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .expect("asked");
+    let closed = event(&mut network, "uplink-flow-closed");
+    assert_eq!(field(&closed, "reason"), "idle");
+}

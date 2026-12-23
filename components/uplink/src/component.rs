@@ -163,14 +163,15 @@ fn flush_events() {
     }
 }
 
-/// Hands the engine's frames to the router and keeps its deadline. Returns whether any went.
+/// Hands the engine's frames to the router and keeps its deadline. Returns whether there is more to
+/// do: a frame went, or a flow lapsed and its job must end.
 fn to_router(t: u64, router_at: &mut Option<u64>) -> bool {
     let Some(n) = uplink_port() else {
         return false;
     };
-    let frames = with_up(|u| u.poll(t)).unwrap_or_default();
+    let (frames, lapsed) = with_up(|u| (u.poll(t), u.take_lapsed())).unwrap_or_default();
     if frames.is_empty() {
-        return false;
+        return lapsed;
     }
     for f in frames {
         router::receive(t, n, &f);
@@ -360,6 +361,7 @@ async fn flow_job(flow: u64, to: SocketAddr) {
 async fn inside_to_host(flow: u64, socket: &TcpSocket) {
     let (mut tx, rx) = wit_stream::new::<u8>();
     let done = socket.send(rx);
+    let lapsed = || with_up(|u| u.lapsed(flow)).unwrap_or(true).then_some(());
     loop {
         let step = state(|| match with_up(|u| u.inside_step(flow, CHUNK)) {
             Some(InsideStep::Pending) => None,
@@ -372,12 +374,13 @@ async fn inside_to_host(flow: u64, socket: &TcpSocket) {
         };
         progress();
         // Until the host took every byte; what is left means the host dropped its end.
-        if !tx.write_all(buf).await.is_empty() {
-            break;
+        match unless(tx.write_all(buf), lapsed).await {
+            Either::Op(left) if left.is_empty() => {}
+            _ => break,
         }
     }
     drop(tx);
-    let _ = done.await;
+    let _ = unless(done.into_future(), lapsed).await;
 }
 
 /// The host's bytes → the engine's socket, as much as its send buffer takes. The host's FIN or
@@ -418,8 +421,9 @@ async fn host_to_inside(flow: u64, socket: &TcpSocket) {
     }
 }
 
-/// `AddressInUse` as `address-in-use`: an error code in the journal's words.
+/// `ErrorCode::AddressInUse` as `address-in-use`: an error code in the journal's words.
 fn kebab(name: &str) -> String {
+    let name = name.strip_prefix("ErrorCode::").unwrap_or(name);
     let mut out = String::new();
     for c in name.chars().take_while(|c| c.is_ascii_alphanumeric()) {
         if c.is_ascii_uppercase() && !out.is_empty() {
@@ -448,12 +452,12 @@ async fn listen_job(forward: usize, at: SocketAddr) {
     });
     let (_listener, mut accepted) = match listened {
         Ok((s, accepted, bound)) => {
-            with_up(|u| u.listening(forward, Ok(bound)));
+            with_up(|u| u.listening(now(), forward, Ok(bound)));
             progress();
             (s, accepted)
         }
         Err(e) => {
-            with_up(|u| u.listening(forward, Err(listen_error(&e))));
+            with_up(|u| u.listening(now(), forward, Err(listen_error(&e))));
             progress();
             return;
         }

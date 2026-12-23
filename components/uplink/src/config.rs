@@ -14,6 +14,7 @@
 //! | `uplink.host-loopback` | inside addresses, at most one per family, whose flows go to the host's loopback (`127.0.0.1`, `::1`) | none |
 //! | `uplink.dns-ttl` | how long an answer of the host's lookup is kept and the TTL it is given | `30s` |
 //! | `uplink.max-flows` | flows at once, 1..=4096 | `256` |
+//! | `uplink.max-forwarded` | of them, those that came in by `uplink.forwards`, 1..=4096: with less than `uplink.max-flows`, what connects to a forward cannot use up the way out's flows | as `uplink.max-flows` |
 //! | `uplink.trace-refused` | `uplink-refused` events: `first` (once per flow), `all` or `none` | `first` |
 //! | `uplink.udp-timeout` | how long a UDP mapping lives without a datagram either way, 1s..=3600s | `30s` |
 //! | `uplink.stun-port` | the UDP port on the uplink's own addresses where it answers STUN Binding requests, or `off` | `3478` |
@@ -155,6 +156,8 @@ pub struct Config {
     pub host_loopback: (Option<Ipv4Addr>, Option<Ipv6Addr>),
     pub dns_ttl_ns: u64,
     pub max_flows: u32,
+    /// Of `max_flows`, the most that came in by the forwards.
+    pub max_forwarded: u32,
     pub trace_refused: Trace,
     /// How long a UDP mapping lives without a datagram either way.
     pub udp_timeout_ns: u64,
@@ -313,6 +316,7 @@ impl Config {
                         | "host-loopback"
                         | "dns-ttl"
                         | "max-flows"
+                        | "max-forwarded"
                         | "trace-refused"
                         | "udp-timeout"
                         | "stun-port"
@@ -399,14 +403,16 @@ impl Config {
                 .ok_or_else(|| invalid("uplink.dns-ttl", v, "a duration from 1s to 86400s"))?,
             None => 30_000_000_000,
         };
-        let max_flows = match get("uplink.max-flows") {
+        let flows = |key: &str, default: u32| match get(key) {
             Some(v) => v
                 .parse::<u32>()
                 .ok()
                 .filter(|n| (1..=MAX_FLOWS).contains(n))
-                .ok_or_else(|| invalid("uplink.max-flows", v, "1..=4096"))?,
-            None => 256,
+                .ok_or_else(|| invalid(key, v, "1..=4096")),
+            None => Ok(default),
         };
+        let max_flows = flows("uplink.max-flows", 256)?;
+        let max_forwarded = flows("uplink.max-forwarded", max_flows)?;
         let trace_refused = match get("uplink.trace-refused") {
             None | Some("first") => Trace::First,
             Some("all") => Trace::All,
@@ -467,6 +473,7 @@ impl Config {
             host_loopback,
             dns_ttl_ns,
             max_flows,
+            max_forwarded,
             trace_refused,
             udp_timeout_ns,
             stun_port,

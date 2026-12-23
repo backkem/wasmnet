@@ -420,6 +420,7 @@ Unknown `uplink.*` keys are errors.
 | `uplink.host-loopback` | inside IP addresses, at most one per family, not loopback | none | Flows to these addresses go to the host's `127.0.0.1` and `::1`, port for port; the host's grant must allow the loopback too. |
 | `uplink.dns-ttl` | duration, 1s..=86400s | `30s` | How long an answer of the host's lookup is kept, and the TTL it is given. |
 | `uplink.max-flows` | integer, 1..=4096 | `256` | Flows at once; a flow past it is refused (`table-full`). |
+| `uplink.max-forwarded` | integer, 1..=4096 | `uplink.max-flows` | Of them, those that came in by `uplink.forwards`; a connection past it is refused (`forwards-full`). |
 | `uplink.trace-refused` | `first`, `all` or `none` | `first` | `uplink-refused` events: once per flow (protocol, source, destination), every time, or never. |
 | `uplink.udp-timeout` | duration, 1s..=3600s | `30s` | How long a UDP mapping lives without a datagram either way. |
 | `uplink.stun-port` | integer, 1..=65535 but 53, or `off` | `3478` | The UDP port on the uplink's own addresses where it answers STUN Binding requests. |
