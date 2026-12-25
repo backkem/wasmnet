@@ -1838,11 +1838,15 @@ impl TcpSockets {
         self.orphans.retain(|o| {
             let sock = sockets.get_mut::<tcp::Socket>(o.handle);
             counters.rx_discarded += discard(sock);
-            if !finished(sock) && now.saturating_sub(o.since) >= ORPHAN_LIMIT_NS {
+            let over = now.saturating_sub(o.since) >= ORPHAN_LIMIT_NS;
+            // Aborted now, its reset leaves with the next poll.
+            if over && sock.state() != State::Closed {
                 sock.abort();
                 return true;
             }
-            if finished(sock) {
+            // One whose reset cannot leave (no neighbour answers) is let go too: kept, its deadline
+            // would stay in the past.
+            if over || finished(sock) {
                 sockets.remove(o.handle);
                 counters.orphans_reaped += 1;
                 return false;

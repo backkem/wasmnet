@@ -715,7 +715,7 @@ fn names_resolve_from_the_hosts_table() {
 
 // ---- TCP sockets for apps ----
 
-use crate::tcp::{Accept, Congestion, RecvStep};
+use crate::tcp::{Accept, Congestion, ORPHAN_LIMIT_NS, RecvStep};
 
 /// A TCP segment on the wire: `(time, sender, flags byte, payload length)`.
 type Seg = (u64, usize, u8, usize);
@@ -946,6 +946,29 @@ fn the_backlog_is_n_listen_sockets_so_two_syns_in_one_poll_both_get_in() {
         let rsts = sim.tcp_segments().iter().filter(|s| s.2 & RST != 0).count();
         assert_eq!(rsts, 0, "backlog {backlog}: no RST");
     }
+}
+
+/// A connection given up to an address that nobody answers for has a reset to send, and never can.
+/// It is let go at the orphans' limit: kept past it, its deadline would stay in the past and the
+/// stack would poll every microsecond from then on.
+#[test]
+fn a_connection_given_up_to_a_missing_neighbor_is_let_go() {
+    let mut sim = Sim::new(vec![node(&a(&[]), 1)], 100 * US);
+    let s = connect(&mut sim, 0, "10.0.0.9:80");
+    sim.run(1_000 * MS);
+    sim.now = 1_000 * MS;
+    let now = sim.now;
+    let (t, net) = sim.tcp(0);
+    t.close(s, now, net.sockets);
+    sim.kick(0);
+    sim.run(now + ORPHAN_LIMIT_NS + 10 * MS);
+    let (t, _) = sim.tcp(0);
+    assert_eq!((t.open(), t.orphans()), (0, 0));
+    assert_eq!(
+        sim.nodes[0].counters.stale_poll_at, 0,
+        "polled without a pause"
+    );
+    assert!(sim.wake.iter().all(Option::is_none), "{:?}", sim.wake);
 }
 
 #[test]
