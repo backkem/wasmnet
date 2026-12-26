@@ -12,7 +12,9 @@
 //! the router sent on the uplink's port are taken from `uplink-port` and handed to the engine,
 //! and the driver is woken. The driver hands the engine's frames to the router with
 //! `receive(now, N, frame)` and keeps the router's deadline from those calls itself (a virtual
-//! timer that calls the router's `poll`), so nothing the router schedules is lost.
+//! timer that calls the router's `poll`), so nothing the router schedules is lost; the host's next
+//! `poll` takes the deadline over, and one timer at a time is armed, so that a deadline put off
+//! since wakes nobody.
 //!
 //! **The host's sockets** are jobs inside the driver task, as the netstack's TCP pumps are: per
 //! flow one job connects, then moves bytes both ways; per name one job asks the host's resolver.
@@ -70,6 +72,9 @@ use wasmnet::uplink::port;
 const CHUNK: usize = 16 * 1024;
 /// Passes in one driver poll before it yields to the executor.
 const MAX_ROUNDS: u32 = 64;
+/// How much later than the armed timer the driver's deadline may be before the timer is another:
+/// one per frame would cost more than a pass too many.
+const PUT_OFF_NS: u64 = 20_000_000;
 
 /// What the instance keeps.
 struct Node {
@@ -87,6 +92,8 @@ thread_local! {
     static WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
     /// A job moved the engine in this pass: run another.
     static PROGRESS: Cell<bool> = const { Cell::new(false) };
+    /// The router's deadline, while only the driver's calls told it: the host has it from its own.
+    static ROUTER_AT: Cell<Option<u64>> = const { Cell::new(None) };
     /// Jobs queued by exports, for the driver to own.
     static JOBS: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
 }
@@ -164,27 +171,26 @@ fn flush_events() {
 }
 
 /// Hands the engine's frames to the router and keeps its deadline. Returns whether there is more to
-/// do: a frame went, or a flow lapsed and its job must end.
-fn to_router(t: u64, router_at: &mut Option<u64>) -> bool {
+/// do: a frame went, or a flow changed and its job must look.
+fn to_router(t: u64) -> bool {
     let Some(n) = uplink_port() else {
         return false;
     };
-    let (frames, lapsed) = with_up(|u| (u.poll(t), u.take_lapsed())).unwrap_or_default();
+    let (frames, changed) = with_up(|u| (u.poll(t), u.take_changed())).unwrap_or_default();
     if frames.is_empty() {
-        return lapsed;
+        return changed;
     }
     for f in frames {
         router::receive(t, n, &f);
     }
-    *router_at = router::poll(t);
+    ROUTER_AT.set(router::poll(t));
     true
 }
 
 /// The one long-lived driver task (spawned by `start`).
 async fn driver() {
-    let mut timers: Vec<(u64, Timer)> = Vec::new();
+    let mut timer: Option<(u64, Timer)> = None;
     let mut jobs: Vec<Job> = Vec::new();
-    let mut router_at: Option<u64> = None;
     poll_fn(|cx| {
         WAKER.with(|w| *w.borrow_mut() = Some(cx.waker().clone()));
         let mut rounds = 0u32;
@@ -192,8 +198,8 @@ async fn driver() {
             WOKEN.with(|w| w.set(false));
             let t = now();
             // The router's own deadline, from the calls the driver made.
-            if router_at.is_some_and(|at| at <= t) {
-                router_at = router::poll(t);
+            if ROUTER_AT.get().is_some_and(|at| at <= t) {
+                ROUTER_AT.set(router::poll(t));
                 take_from_router();
             }
             // Jobs first: they move bytes between the host and the engine.
@@ -202,7 +208,7 @@ async fn driver() {
             jobs.retain_mut(|job| job.as_mut().poll(cx).is_pending());
             let moved = PROGRESS.with(|p| p.replace(false));
             // The engine, then the router, then what the router sent back.
-            let sent = to_router(t, &mut router_at);
+            let sent = to_router(t);
             take_from_router();
             // What the engine asks of the host.
             let requests = with_up(Uplink::take_requests).unwrap_or_default();
@@ -227,14 +233,19 @@ async fn driver() {
                 cx.waker().wake_by_ref();
             }
             let next = with_up(|u| u.next_wakeup(t)).flatten();
-            for at in [next, router_at].into_iter().flatten() {
-                if !timers.iter().any(|(armed, _)| *armed <= at) {
-                    timers.push((at, Box::pin(monotonic_clock::wait_until(at))));
-                }
+            let next = [next, ROUTER_AT.get()].into_iter().flatten().min();
+            let stands = |armed: u64| next.is_some_and(|at| armed <= at && at - armed < PUT_OFF_NS);
+            if !timer.as_ref().is_some_and(|(armed, _)| stands(*armed)) {
+                // The old one is cancelled before the next is armed.
+                drop(timer.take());
+                timer = next.map(|at| (at, Box::pin(monotonic_clock::wait_until(at)) as Timer));
             }
-            let armed = timers.len();
-            timers.retain_mut(|(_, timer)| timer.as_mut().poll(cx).is_pending());
-            if timers.len() != armed || WOKEN.with(Cell::get) {
+            let fired =
+                (timer.as_mut()).is_some_and(|(_, timer)| timer.as_mut().poll(cx).is_ready());
+            if fired {
+                timer = None;
+            }
+            if fired || WOKEN.with(Cell::get) {
                 continue;
             }
             return Poll::<()>::Pending;
@@ -635,6 +646,10 @@ impl served_device::Guest for Component {
 
     fn poll(now: u64) -> Option<u64> {
         let next = router::poll(now);
+        // The host has it now: the driver lets go of the timer it armed for it.
+        if ROUTER_AT.take().is_some() {
+            wake_driver();
+        }
         take_from_router();
         next
     }

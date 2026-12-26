@@ -802,15 +802,16 @@ fn a_forwarded_flow_the_inside_ended_goes_once_it_is_quiet() {
     }
     assert_eq!(n.up.inside_step(left, 100), InsideStep::Data(b"bye".into()));
     assert_eq!(n.up.inside_step(left, 100), InsideStep::End);
+    n.up.take_changed();
     for _ in 0..29 {
         n.settle(1_000);
     }
     assert!(!n.up.lapsed(left));
-    assert!(!n.up.take_lapsed());
+    assert!(!n.up.take_changed());
     for _ in 0..2 {
         n.settle(1_000);
     }
-    assert!(n.up.lapsed(left) && n.up.take_lapsed());
+    assert!(n.up.lapsed(left) && n.up.take_changed());
     assert_eq!(n.up.send_room(left), None, "the host is read no more");
     n.up.host_done(left);
     n.settle(1);
@@ -877,6 +878,29 @@ fn a_forwarded_connection_is_opened_inside_and_carried_through_a_half_close() {
     assert_eq!(n.up.flow_count(), 0);
     let counters = n.up.counter_list();
     assert!(counters.contains(&("uplink-forward-accepted".to_owned(), 1)));
+}
+
+/// A reset calls for no answer: no frame goes out, and the glue is told all the same.
+#[test]
+fn an_inside_that_refuses_is_said_though_no_frame_goes() {
+    let mut n = forwarding(&[]);
+    let flow = n.up.accepted(n.now, 0, sa(PEER)).expect("a flow");
+    let mut quiet = None;
+    for _ in 0..8 {
+        n.side.poll(instant(n.now), &mut n.phy, &mut n.sockets);
+        for f in std::mem::take(&mut n.phy.tx) {
+            n.up.receive(n.now, f);
+        }
+        n.up.take_changed();
+        let out = n.up.poll(n.now);
+        if n.up.inside_step(flow, 100) == InsideStep::End {
+            quiet = Some(out.is_empty());
+            break;
+        }
+        n.phy.rx.extend(out);
+    }
+    assert_eq!(quiet, Some(true), "the reset ended it, and nothing went");
+    assert!(n.up.take_changed());
 }
 
 /// An inside server whose whole answer and FIN go in one segment, after the client shut its

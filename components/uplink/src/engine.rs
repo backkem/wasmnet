@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
@@ -310,8 +310,8 @@ pub struct Uplink {
     probed: (udp::Probe, udp::Probe),
     /// Each forward's listener.
     listeners: Vec<Listener>,
-    /// A flow lapsed since the glue last asked ([`Uplink::take_lapsed`]).
-    lapsed: bool,
+    /// A flow changed since the glue last asked ([`Uplink::take_changed`]).
+    changed: bool,
     /// The next of the uplink's own ports to try for a forwarded flow.
     next_port: u16,
 }
@@ -386,7 +386,7 @@ impl Uplink {
             udp_by_inside: BTreeMap::new(),
             probed: (udp::Probe::NotAsked, udp::Probe::NotAsked),
             listeners,
-            lapsed: false,
+            changed: false,
             next_port: *FORWARD_PORTS.start(),
         }
     }
@@ -819,8 +819,7 @@ impl Uplink {
                 ("inside-from", local.to_string()),
             ],
         );
-        self.iface
-            .poll(instant(now), &mut self.phy, &mut self.sockets);
+        self.run(now);
         Some(id)
     }
 
@@ -1030,11 +1029,16 @@ impl Uplink {
         }
     }
 
+    /// Runs smoltcp at `now`.
+    fn run(&mut self, now: u64) {
+        let polled = (self.iface).poll(instant(now), &mut self.phy, &mut self.sockets);
+        self.changed |= polled == PollResult::SocketStateChanged;
+    }
+
     /// Runs smoltcp at `now`, retires the flows that are over, and gives every frame for the
     /// router, in order.
     pub fn poll(&mut self, now: u64) -> Vec<Vec<u8>> {
-        self.iface
-            .poll(instant(now), &mut self.phy, &mut self.sockets);
+        self.run(now);
         // Forwarded flows: the inside server answered, or the connection ended before it did (a
         // reset at once, or no answer within the connect bound).
         for f in self.flows.values_mut() {
@@ -1053,7 +1057,7 @@ impl Uplink {
                 } else if !i.lapsed && now.saturating_sub(i.moved.1) >= FORWARD_LINGER_NS {
                     s.abort();
                     i.lapsed = true;
-                    self.lapsed = true;
+                    self.changed = true;
                 }
                 continue;
             }
@@ -1168,10 +1172,10 @@ impl Uplink {
             .is_none_or(|f| f.inbound.as_ref().is_some_and(|i| i.lapsed))
     }
 
-    /// Whether a flow lapsed since the last call: the glue's jobs have something to do though no
-    /// frame says so.
-    pub fn take_lapsed(&mut self) -> bool {
-        std::mem::take(&mut self.lapsed)
+    /// Whether a flow changed since the last call (it lapsed, or a frame reached its socket): the
+    /// glue's jobs may have something to do though no frame goes out, as after a reset.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// The events since the last call.
