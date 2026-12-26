@@ -490,8 +490,7 @@ impl Router {
         let Some(t) = self.tunnels.slots[slot].as_mut() else {
             return;
         };
-        t.c.tx_packets += 1;
-        t.c.tx_bytes += packet.len() as u64;
+        t.on_sent(now, packet.len());
         let udp = t.spec.udp;
         if !self.outer_send(now, None, udp, peer, &datagram, out)
             && let Some(t) = self.tunnels.slots[slot].as_mut()

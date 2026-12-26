@@ -17,8 +17,9 @@
 //! While it is not up it sends a check (a STUN Binding request whose `USERNAME` is the tunnel
 //! id) to every candidate each `probe`, for at most `rounds` rounds. The first success response
 //! (or data packet) with the tunnel's id brings it up, with the endpoint it came from as its
-//! peer. Once up it sends a check to the peer every `keepalive`, which holds NAT mappings open;
-//! any packet with its id from another endpoint moves the peer there (roaming, as after a NAT
+//! peer. Once up it sends a check to the peer when for `keepalive` nothing came from it or nothing
+//! went to it, which holds NAT mappings open and finds out a dead path; packets that cross both
+//! ways do both themselves. Any packet with its id from another endpoint moves the peer there (roaming, as after a NAT
 //! rebinding); nothing heard from the peer for `dead` takes it down, and probing starts again.
 //! A tunnel that runs out of rounds is `failed` until a new candidate arrives.
 //!
@@ -374,6 +375,8 @@ pub struct Tunnel {
     rounds: u32,
     next: u64,
     last_rx: u64,
+    /// When something last went to the peer.
+    last_tx: u64,
     since: u64,
     pub c: Counters,
     /// A keyed tunnel's keys and what it knows of its peer's.
@@ -532,6 +535,7 @@ impl Tunnel {
             rounds: 0,
             next: now,
             last_rx: now,
+            last_tx: now,
             since: now,
             c: Counters::default(),
         };
@@ -592,6 +596,24 @@ impl Tunnel {
         }
     }
 
+    /// Something came from the peer or went to it: once both did, the next check is `keepalive`
+    /// after the earlier of the two. While the peer has not shown that it holds a new key, checks
+    /// go on as they were: they alone tell it.
+    fn put_off(&mut self) {
+        if self.state == State::Up && self.crypto.as_ref().is_none_or(|c| c.prev.is_none()) {
+            let both = self.last_rx.min(self.last_tx);
+            self.next = self.next.max(both.saturating_add(self.spec.keepalive_ns));
+        }
+    }
+
+    /// An inner packet of `len` bytes went to the peer.
+    pub fn on_sent(&mut self, now: u64, len: usize) {
+        self.c.tx_packets += 1;
+        self.c.tx_bytes += len as u64;
+        self.last_tx = now;
+        self.put_off();
+    }
+
     fn check(&mut self, to: SocketAddr, out: &mut Vec<Action>) {
         self.seq += 1;
         self.c.checks_sent += 1;
@@ -645,6 +667,7 @@ impl Tunnel {
             State::Up => {
                 if let Some(p) = self.peer {
                     self.check(p, out);
+                    self.last_tx = now;
                 }
                 self.next = now + self.spec.keepalive_ns;
             }
@@ -769,6 +792,7 @@ impl Tunnel {
             self.peer = Some(from);
             self.c.roamed += 1;
         }
+        self.put_off();
     }
 
     /// A check for this tunnel from `from`: answered with the endpoint it came from, learnt as a
@@ -785,6 +809,7 @@ impl Tunnel {
             to: from,
             datagram: stun::success(t, from),
         });
+        self.last_tx = now;
         if self.state == State::Up {
             self.heard(now, from, out);
         } else {
@@ -968,6 +993,7 @@ impl Tunnel {
         let datagram = stun::success_signed(t, from, k.sa(), &k.password);
         self.c.requests_received += 1;
         out.push(Action::Send { to: from, datagram });
+        self.last_tx = now;
         self.confirmed(which, out);
         if self.state == State::Up {
             self.heard(now, from, out);

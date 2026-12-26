@@ -147,9 +147,13 @@ A tunnel is `idle` (nothing to probe), `probing`, `up` or `failed`.
   id: the endpoint it came from is the peer (`tunnel-up {tunnel, peer, after-ns}`), the port's
   carrier comes up, and routes over it carry packets. Until then they answer unreachable, as a
   down port does.
-- **Keepalives**: once up, a check to the peer every `keepalive` (25 s, under every NAT UDP
-  timeout RFC 4787 allows). Its answer refreshes the NAT mappings on both sides and reports the
-  tunnel's reflexive endpoint.
+- **Keepalives**: once up, a check to the peer when for `keepalive` (25 s, under every NAT UDP
+  timeout RFC 4787 allows) nothing came from it or nothing went to it. Its answer refreshes the
+  NAT mappings on both sides and reports the tunnel's reflexive endpoint. Packets that cross both
+  ways put it off: they refresh the mappings and show the peer alive themselves, and a tunnel in
+  use wakes nobody for a check. One way alone does not: RFC 4787 (REQ-6) promises a refresh only by
+  what goes out. While a new key is not confirmed the checks go on every `keepalive`, since they
+  alone tell the peer of it.
 - **Roaming**: once up, any check or data packet with the tunnel's id from another endpoint
   (of either family) moves the peer there (`tunnel-roamed {tunnel, from, to}`); an answer does
   not (it only says one of the round's checks got through, [mixed

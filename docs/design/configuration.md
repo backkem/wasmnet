@@ -375,7 +375,7 @@ tunnels; their ports follow the cabled ones in name order. `id` and `local` are 
 | `tunnel.<name>.mtu` | integer, 1280..=9000 | by the peer's family: `1464` over IPv4, `1444` over IPv6; with a key `1438` and `1418` | The tunnel port's IP MTU: 1500 minus the outer IPv4 (20) or IPv6 (40) header, UDP (8), and Geneve (8) or ESP (34). Without it the MTU follows the family of the peer the tunnel is up with. |
 | `tunnel.<name>.probe` | duration above zero | `100ms` | Time between two probing rounds. |
 | `tunnel.<name>.rounds` | integer, 1..=1000 | `20` | Probing rounds without an answer before the tunnel is `failed`. |
-| `tunnel.<name>.keepalive` | duration above zero | `25s` | Time between two checks to the peer while up. |
+| `tunnel.<name>.keepalive` | duration above zero | `25s` | How long nothing comes from the peer or goes to it, while up, before it is sent a check. |
 | `tunnel.<name>.dead` | duration above `keepalive` | `80s` | Silence from the peer that takes the tunnel down. |
 | `tunnel.<name>.mss-clamp` | `true` or `false` | `true` | Lower the MSS of TCP SYNs crossing the tunnel to fit its MTU. |
 | `tunnel.<name>.allow` | a comma-separated list of allow rules (see below), at most 256 | none: everything | The packet filter for packets that arrive through the tunnel, like `port<N>.allow`. |

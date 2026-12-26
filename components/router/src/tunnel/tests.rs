@@ -169,6 +169,61 @@ fn keepalives_hold_it_up_and_silence_takes_it_down() {
     assert_eq!(sent(&out).len(), 1);
 }
 
+/// Packets that cross both ways are the checks of a tunnel that is up; one way alone is not enough
+/// (what only comes in holds no mapping open, what only goes out says nothing of the peer), and
+/// silence is found out as soon as ever.
+#[test]
+fn packets_both_ways_put_the_check_off() {
+    let peer = e("203.0.113.2:6081");
+    let s = [
+        ("peer", "203.0.113.2:6081"),
+        ("keepalive", "1s"),
+        ("dead", "3s"),
+    ];
+    let up = || {
+        let mut t = Tunnel::new("to-b", spec(&s), 0);
+        let mut out = Vec::new();
+        t.poll(0, &mut out);
+        let tx = txid_of(&sent(&out)[0].1);
+        t.on_response(0, peer, &tx, None, &mut out);
+        t
+    };
+    // Every 400 ms, for 6 s: a packet from the peer, one to it, or both.
+    let checks = |came: bool, went: bool| {
+        let (mut t, mut out) = (up(), Vec::new());
+        for n in 1..=15 {
+            let now = n * 400 * MS;
+            while let Some(at) = t.deadline().filter(|at| *at <= now) {
+                t.poll(at, &mut out);
+            }
+            if came {
+                t.on_data(now, peer, 60, &mut out);
+            }
+            if went && t.state() == State::Up {
+                t.on_sent(now, 60);
+            }
+        }
+        (t.state(), sent(&out).len())
+    };
+    assert_eq!(checks(true, true), (State::Up, 0));
+    let (state, sent_then) = checks(true, false);
+    assert_eq!(state, State::Up);
+    assert!((5..=6).contains(&sent_then), "{sent_then}");
+    assert_ne!(checks(false, true).0, State::Up);
+
+    // The last packets at 400 ms: checks at 1.4 s and 2.4 s, down 3 s after the last one heard.
+    let (mut t, mut out) = (up(), Vec::new());
+    t.on_sent(400 * MS, 60);
+    t.on_data(400 * MS, peer, 60, &mut out);
+    let mut at = Vec::new();
+    while t.state() == State::Up {
+        at.push(t.deadline().unwrap() / MS);
+        t.poll(at[at.len() - 1] * MS, &mut out);
+    }
+    assert_eq!(at, [1_400, 2_400, 3_400]);
+    assert_eq!(kinds(&out), ["tunnel-down"]);
+}
+
 #[test]
 fn runs_out_of_rounds_and_a_new_candidate_restarts_it() {
     let mut t = Tunnel::new(
@@ -248,11 +303,11 @@ fn roams_to_the_peers_new_endpoint() {
     assert_eq!(t.c.roamed, 1);
     // Keepalives follow the peer.
     out.clear();
-    t.poll(26 * S, &mut out);
+    t.poll(30 * S, &mut out);
     assert_eq!(sent(&out)[0].0, e("203.0.113.2:1025"));
     // Data from yet another endpoint moves it too.
     out.clear();
-    t.on_data(27 * S, e("203.0.113.2:1026"), 60, &mut out);
+    t.on_data(31 * S, e("203.0.113.2:1026"), 60, &mut out);
     assert_eq!(t.peer(), Some(e("203.0.113.2:1026")));
 }
 
